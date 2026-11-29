@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import App from '../../App';
@@ -155,6 +155,55 @@ describe('App UI integration', () => {
     await user.click(returnBtn);
     expect(
       screen.queryByRole('button', { name: 'Volver al mes actual' })
+    ).not.toBeInTheDocument();
+  });
+
+  it('toggles between net euros and hours goals via compact switch and hides switch when only one goal is configured', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const summarySection = screen.getByRole('region', {
+      name: /Resumen del ciclo actual/i,
+    });
+
+    // Both goals active by default (600 € and 45h): shows net goal only and compact switch
+    expect(within(summarySection).getByText('Meta neta')).toBeInTheDocument();
+    expect(within(summarySection).queryByText('Meta de horas')).not.toBeInTheDocument();
+
+    const netToggle = within(summarySection).getByRole('button', {
+      name: 'Ver meta neta en euros',
+    });
+    const hoursToggle = within(summarySection).getByRole('button', {
+      name: 'Ver meta de horas',
+    });
+    expect(netToggle).toHaveAttribute('aria-pressed', 'true');
+    expect(hoursToggle).toHaveAttribute('aria-pressed', 'false');
+
+    // Switch to hours goal
+    await user.click(hoursToggle);
+    expect(within(summarySection).getByText('Meta de horas')).toBeInTheDocument();
+    expect(within(summarySection).queryByText('Meta neta')).not.toBeInTheDocument();
+    expect(hoursToggle).toHaveAttribute('aria-pressed', 'true');
+
+    // Persists across tab switches
+    await user.click(screen.getByRole('button', { name: 'Calendario' }));
+    await user.click(screen.getByRole('button', { name: 'Turnos' }));
+    const summaryAfterNav = screen.getByRole('region', {
+      name: /Resumen del ciclo actual/i,
+    });
+    expect(within(summaryAfterNav).getByText('Meta de horas')).toBeInTheDocument();
+    expect(within(summaryAfterNav).queryByText('Meta neta')).not.toBeInTheDocument();
+
+    // When only one goal is active, compact switch disappears and single goal renders directly
+    act(() => {
+      useShiftStore.getState().updateSettings({
+        monthlyGoalNetEuros: 700,
+        monthlyGoalHours: null,
+      });
+    });
+    expect(within(summaryAfterNav).getByText('Meta neta')).toBeInTheDocument();
+    expect(
+      within(summaryAfterNav).queryByRole('group', { name: 'Cambiar meta visible' })
     ).not.toBeInTheDocument();
   });
 

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import type { CycleAnalytics } from '../../domain/analytics';
 import {
   formatCurrency,
@@ -7,13 +7,40 @@ import {
   formatPercentage,
 } from '../../domain/formatters';
 
+export type GoalViewMode = 'net' | 'hours';
+
 interface CycleSummaryHeroProps {
   analytics: CycleAnalytics;
+  goalViewMode?: GoalViewMode;
+  onChangeGoalViewMode?: (mode: GoalViewMode) => void;
 }
 
-export const CycleSummaryHero: React.FC<CycleSummaryHeroProps> = ({ analytics }) => {
-  const hasAnyGoal =
-    analytics.goalEurosTarget !== null || analytics.goalHoursTarget !== null;
+export const CycleSummaryHero: React.FC<CycleSummaryHeroProps> = ({
+  analytics,
+  goalViewMode,
+  onChangeGoalViewMode,
+}) => {
+  const [internalGoalView, setInternalGoalView] = useState<GoalViewMode>('net');
+  const selectedGoalView = goalViewMode ?? internalGoalView;
+
+  const handleSelectGoalView = (mode: GoalViewMode) => {
+    if (onChangeGoalViewMode) {
+      onChangeGoalViewMode(mode);
+    } else {
+      setInternalGoalView(mode);
+    }
+  };
+
+  const hasEurosGoal = analytics.goalEurosTarget !== null;
+  const hasHoursGoal = analytics.goalHoursTarget !== null;
+  const hasAnyGoal = hasEurosGoal || hasHoursGoal;
+  const hasBothGoals = hasEurosGoal && hasHoursGoal;
+
+  const activeGoalView: GoalViewMode = hasBothGoals
+    ? selectedGoalView
+    : hasEurosGoal
+      ? 'net'
+      : 'hours';
 
   return (
     <section
@@ -50,19 +77,62 @@ export const CycleSummaryHero: React.FC<CycleSummaryHeroProps> = ({ analytics })
       {hasAnyGoal && (
         <div className="mt-3 space-y-2.5 border-t border-border pt-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-text">Metas del ciclo</span>
-            <span
-              className={`rounded-sm border px-2 py-0.5 text-xs font-medium ${
-                analytics.isCustomGoalOverride
-                  ? 'border-info-line bg-info-quiet text-blue-500'
-                  : 'border-border bg-surface-muted text-text-secondary'
+            <div
+              className={`flex min-w-0 items-center gap-2 ${
+                hasBothGoals ? '' : 'flex-1 justify-between'
               }`}
             >
-              {analytics.isCustomGoalOverride ? 'Personalizada' : 'Meta base'}
-            </span>
+              <span className="truncate text-xs font-semibold text-text">
+                {hasBothGoals ? 'Metas del ciclo' : 'Meta del ciclo'}
+              </span>
+              <span
+                className={`shrink-0 rounded-sm border px-2 py-0.5 text-xs font-medium ${
+                  analytics.isCustomGoalOverride
+                    ? 'border-info-line bg-info-quiet text-blue-500'
+                    : 'border-border bg-surface-muted text-text-secondary'
+                }`}
+              >
+                {analytics.isCustomGoalOverride ? 'Personalizada' : 'Meta base'}
+              </span>
+            </div>
+
+            {hasBothGoals && (
+              <div
+                role="group"
+                aria-label="Cambiar meta visible"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-surface-muted p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={activeGoalView === 'net'}
+                  aria-label="Ver meta neta en euros"
+                  onClick={() => handleSelectGoalView('net')}
+                  className={`font-mono inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-sm px-2.5 text-xs transition-transform duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ${
+                    activeGoalView === 'net'
+                      ? 'bg-selected font-semibold text-text'
+                      : 'font-medium text-text-secondary hover:text-text'
+                  }`}
+                >
+                  €
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeGoalView === 'hours'}
+                  aria-label="Ver meta de horas"
+                  onClick={() => handleSelectGoalView('hours')}
+                  className={`font-mono inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-sm px-2.5 text-xs transition-transform duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus ${
+                    activeGoalView === 'hours'
+                      ? 'bg-selected font-semibold text-text'
+                      : 'font-medium text-text-secondary hover:text-text'
+                  }`}
+                >
+                  h
+                </button>
+              </div>
+            )}
           </div>
 
-          {analytics.goalEurosTarget !== null && (
+          {activeGoalView === 'net' && analytics.goalEurosTarget !== null && (
             <div>
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="shrink-0 font-medium text-text-secondary">
@@ -107,7 +177,7 @@ export const CycleSummaryHero: React.FC<CycleSummaryHeroProps> = ({ analytics })
             </div>
           )}
 
-          {analytics.goalHoursTarget !== null && (
+          {activeGoalView === 'hours' && analytics.goalHoursTarget !== null && (
             <div>
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="shrink-0 font-medium text-text-secondary">

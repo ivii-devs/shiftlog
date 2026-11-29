@@ -3,7 +3,10 @@ import { CalendarView } from './components/calendar/CalendarView';
 import { AppShell } from './components/layout/AppShell';
 import type { AppTab } from './components/layout/BottomNav';
 import { SettingsView } from './components/settings/SettingsView';
-import { CycleSummaryHero } from './components/shifts/CycleSummaryHero';
+import {
+  CycleSummaryHero,
+  type GoalViewMode,
+} from './components/shifts/CycleSummaryHero';
 import { QuickTemplatesBar } from './components/shifts/QuickTemplatesBar';
 import { RepeatShiftSheet } from './components/shifts/RepeatShiftSheet';
 import { ShiftFormSheet } from './components/shifts/ShiftFormSheet';
@@ -33,6 +36,7 @@ export const App: React.FC = () => {
   const [repeatingShift, setRepeatingShift] = useState<ShiftRecord | null>(null);
 
   const [exportEventId, setExportEventId] = useState<string>('all');
+  const [goalViewMode, setGoalViewMode] = useState<GoalViewMode>('net');
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -122,7 +126,11 @@ export const App: React.FC = () => {
         {activeTab === 'shifts' && (
           <div className="scroll-container flex-1 min-h-0 flex flex-col overflow-y-auto">
             <div className="mx-auto w-full max-w-2xl space-y-3.5 px-4 py-3.5 pb-10">
-              <CycleSummaryHero analytics={analytics} />
+              <CycleSummaryHero
+                analytics={analytics}
+                goalViewMode={goalViewMode}
+                onChangeGoalViewMode={setGoalViewMode}
+              />
               <QuickTemplatesBar />
               <ShiftList
                 cycleShifts={cycleShifts}
