@@ -1,9 +1,11 @@
+import { timeToMinutes } from './calculations';
 import {
   diffCalendarDays,
   enumerateCycleDates,
   filterShiftsByCycle,
   getAdjacentCycle,
   getLastSixCycles,
+  isDateInCycle,
   resolveCycleGoals,
 } from './cycles';
 import { getTodayIsoLocal, parseIsoDateLocal, round2 } from './formatters';
@@ -11,6 +13,7 @@ import type {
   AppSettings,
   CategoryColor,
   CycleWindow,
+  ScheduledShift,
   ShiftRecord,
   WorkEvent,
 } from './types';
@@ -72,6 +75,31 @@ export interface WeeklyCycleBarItem {
 }
 
 export type CyclePhase = 'past' | 'current' | 'future';
+export type PlannedEstimateSource = 'history' | 'template' | 'default';
+export type ProjectionBasis = 'planned' | 'pace' | 'closed' | 'future';
+
+export interface EventAverageEstimate {
+  eventId: string;
+  eventName: string;
+  color: CategoryColor;
+  avgMinutes: number;
+  avgNetAmount: number;
+  source: PlannedEstimateSource;
+  sampleShiftsCount: number;
+}
+
+export interface PlannedEventSummary {
+  eventId: string;
+  eventName: string;
+  color: CategoryColor;
+  daysCount: number;
+  avgMinutesPerShift: number;
+  avgNetPerShift: number;
+  estimatedMinutes: number;
+  estimatedNet: number;
+  source: PlannedEstimateSource;
+  sampleShiftsCount: number;
+}
 
 export interface CyclePredictions {
   cyclePhase: CyclePhase;
@@ -82,6 +110,11 @@ export interface CyclePredictions {
   scheduledFutureNet: number;
   scheduledFutureMinutes: number;
   scheduledFutureShiftsCount: number;
+  plannedDaysCount: number;
+  plannedDaysEstimatedNet: number;
+  plannedDaysEstimatedMinutes: number;
+  projectionBasis: ProjectionBasis;
+  plannedEventSummaries: PlannedEventSummary[];
   projectedTotalNet: number;
   projectedTotalMinutes: number;
   requiredNetPerRemainingDay: number;
@@ -208,14 +241,78 @@ export function simulateExtraWork(
   };
 }
 
+export function computeEventShiftAverage(
+  eventId: string,
+  allShifts: ShiftRecord[],
+  events: WorkEvent[]
+): EventAverageEstimate | null {
+  const event = events.find((e) => e.id === eventId);
+  const eventShifts = allShifts.filter((s) => s.eventId === eventId);
+
+  if (eventShifts.length > 0) {
+    const totalMinutes = eventShifts.reduce(
+      (acc, s) => acc + s.computed.billableMinutes,
+      0
+    );
+    const totalNet = eventShifts.reduce(
+      (acc, s) => acc + s.computed.totalNetAmount,
+      0
+    );
+    const sample = eventShifts[0];
+    return {
+      eventId,
+      eventName: event?.name ?? sample.snapshot.eventNameSnap,
+      color: event?.color ?? sample.snapshot.eventColorSnap,
+      avgMinutes: Math.round(totalMinutes / eventShifts.length),
+      avgNetAmount: round2(totalNet / eventShifts.length),
+      source: 'history',
+      sampleShiftsCount: eventShifts.length,
+    };
+  }
+
+  if (!event) return null;
+
+  const firstTpl = event.quickTemplates[0];
+  let avgMinutes = 360;
+  let source: PlannedEstimateSource = 'default';
+
+  if (firstTpl) {
+    const start = timeToMinutes(firstTpl.startTime);
+    const end = timeToMinutes(firstTpl.endTime);
+    const raw = end > start ? end - start : 1440 - start + end;
+    const breakMins = event.hasUnpaidBreak
+      ? firstTpl.breakMinutes ?? event.defaultBreakMinutes
+      : 0;
+    const netMins = Math.max(0, raw - breakMins);
+    if (netMins > 0) {
+      avgMinutes = netMins;
+      source = 'template';
+    }
+  }
+
+  const avgNetAmount = round2((avgMinutes / 60) * event.netRate);
+
+  return {
+    eventId: event.id,
+    eventName: event.name,
+    color: event.color,
+    avgMinutes,
+    avgNetAmount,
+    source,
+    sampleShiftsCount: 0,
+  };
+}
+
 export function computeCycleAnalytics(params: {
   cycle: CycleWindow;
   allShifts: ShiftRecord[];
   events: WorkEvent[];
   settings: AppSettings;
+  scheduledShifts?: ScheduledShift[];
   referenceDate?: string;
 }): CycleAnalytics {
   const { cycle, allShifts, events, settings } = params;
+  const scheduledShifts = params.scheduledShifts ?? [];
   const todayIso = params.referenceDate ?? getTodayIsoLocal();
   const cycleShifts = filterShiftsByCycle(allShifts, cycle);
 
@@ -460,25 +557,97 @@ export function computeCycleAnalytics(params: {
   const earnedToDateNet = round2(earnedToDateNetRaw);
   const scheduledFutureNet = round2(scheduledFutureNetRaw);
 
+  // Eligible planned (unscheduled-hours) shifts within this cycle
+  const workedEventDateKeys = new Set(
+    cycleShifts.map((s) => `${s.eventId}|${s.date}`)
+  );
+  const seenPlannedKeys = new Set<string>();
+  const plannedCountByEvent = new Map<string, number>();
+
+  if (cyclePhase !== 'past') {
+    for (const sc of scheduledShifts) {
+      if (!isDateInCycle(sc.date, cycle)) continue;
+      if (cyclePhase === 'current' && sc.date < todayIso) continue;
+      const key = `${sc.eventId}|${sc.date}`;
+      if (workedEventDateKeys.has(key) || seenPlannedKeys.has(key)) continue;
+      if (!events.some((ev) => ev.id === sc.eventId)) continue;
+      seenPlannedKeys.add(key);
+      plannedCountByEvent.set(
+        sc.eventId,
+        (plannedCountByEvent.get(sc.eventId) ?? 0) + 1
+      );
+    }
+  }
+
+  const plannedEventSummaries: PlannedEventSummary[] = [];
+  let plannedDaysCount = 0;
+  let plannedDaysEstimatedMinutes = 0;
+  let plannedDaysEstimatedNetRaw = 0;
+
+  for (const [evId, daysCount] of plannedCountByEvent.entries()) {
+    const avg = computeEventShiftAverage(evId, allShifts, events);
+    if (!avg) continue;
+    const estimatedMinutes = avg.avgMinutes * daysCount;
+    const estimatedNet = round2(avg.avgNetAmount * daysCount);
+
+    plannedDaysCount += daysCount;
+    plannedDaysEstimatedMinutes += estimatedMinutes;
+    plannedDaysEstimatedNetRaw += estimatedNet;
+
+    plannedEventSummaries.push({
+      eventId: avg.eventId,
+      eventName: avg.eventName,
+      color: avg.color,
+      daysCount,
+      avgMinutesPerShift: avg.avgMinutes,
+      avgNetPerShift: avg.avgNetAmount,
+      estimatedMinutes,
+      estimatedNet,
+      source: avg.source,
+      sampleShiftsCount: avg.sampleShiftsCount,
+    });
+  }
+
+  plannedEventSummaries.sort((a, b) => b.estimatedNet - a.estimatedNet);
+  const plannedDaysEstimatedNet = round2(plannedDaysEstimatedNetRaw);
+
   let projectedTotalNet = totalNetEarned;
   let projectedTotalMinutes = totalBillableMinutes;
+  let projectionBasis: ProjectionBasis = 'closed';
 
   if (cyclePhase === 'current') {
-    const dailyNetPace = elapsedDays > 0 ? earnedToDateNet / elapsedDays : 0;
-    const dailyMinutesPace = elapsedDays > 0 ? workedToDateMinutes / elapsedDays : 0;
-    const projectedRemainingNet = Math.max(
-      dailyNetPace * remainingDays,
-      scheduledFutureNet
-    );
-    const projectedRemainingMinutes = Math.max(
-      dailyMinutesPace * remainingDays,
-      scheduledFutureMinutes
-    );
-    projectedTotalNet = round2(earnedToDateNet + projectedRemainingNet);
-    projectedTotalMinutes = Math.round(workedToDateMinutes + projectedRemainingMinutes);
+    if (plannedDaysCount > 0) {
+      projectedTotalNet = round2(
+        earnedToDateNet + scheduledFutureNet + plannedDaysEstimatedNet
+      );
+      projectedTotalMinutes = Math.round(
+        workedToDateMinutes + scheduledFutureMinutes + plannedDaysEstimatedMinutes
+      );
+      projectionBasis = 'planned';
+    } else {
+      const dailyNetPace = elapsedDays > 0 ? earnedToDateNet / elapsedDays : 0;
+      const dailyMinutesPace =
+        elapsedDays > 0 ? workedToDateMinutes / elapsedDays : 0;
+      const projectedRemainingNet = Math.max(
+        dailyNetPace * remainingDays,
+        scheduledFutureNet
+      );
+      const projectedRemainingMinutes = Math.max(
+        dailyMinutesPace * remainingDays,
+        scheduledFutureMinutes
+      );
+      projectedTotalNet = round2(earnedToDateNet + projectedRemainingNet);
+      projectedTotalMinutes = Math.round(
+        workedToDateMinutes + projectedRemainingMinutes
+      );
+      projectionBasis = 'pace';
+    }
   } else if (cyclePhase === 'future') {
-    projectedTotalNet = scheduledFutureNet;
-    projectedTotalMinutes = scheduledFutureMinutes;
+    projectedTotalNet = round2(scheduledFutureNet + plannedDaysEstimatedNet);
+    projectedTotalMinutes = Math.round(
+      scheduledFutureMinutes + plannedDaysEstimatedMinutes
+    );
+    projectionBasis = plannedDaysCount > 0 ? 'planned' : 'future';
   }
 
   const remainingWeeksDivisor = Math.max(1, remainingDays / 7);
@@ -530,6 +699,11 @@ export function computeCycleAnalytics(params: {
     scheduledFutureNet,
     scheduledFutureMinutes,
     scheduledFutureShiftsCount,
+    plannedDaysCount,
+    plannedDaysEstimatedNet,
+    plannedDaysEstimatedMinutes,
+    projectionBasis,
+    plannedEventSummaries,
     projectedTotalNet,
     projectedTotalMinutes,
     requiredNetPerRemainingDay,

@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { computeCycleAnalytics, simulateExtraWork } from '../analytics';
+import {
+  computeCycleAnalytics,
+  computeEventShiftAverage,
+  simulateExtraWork,
+} from '../analytics';
 import { calculateShiftTotals, createHistoricalSnapshot } from '../calculations';
 import { getCycleForDate, getLastSixCycles, resolveCycleGoals } from '../cycles';
-import type { AppSettings, ShiftRecord, WorkEvent } from '../types';
+import type { AppSettings, ScheduledShift, ShiftRecord, WorkEvent } from '../types';
 
 const eventA: WorkEvent = {
   id: 'ev-a',
@@ -328,5 +332,161 @@ describe('cycles, per-month goals, analytics, predictions & simulator (T-02)', (
     expect(simShifts.totalNet).toBe(880);
     expect(simShifts.netGoalPct).toBe(100);
     expect(simShifts.hoursGoalPct).toBe(100);
+  });
+
+  it('computes event average from multi-month history, first quick template fallback, and 6h default fallback (AC08)', () => {
+    const eventWithTemplate: WorkEvent = {
+      ...eventA,
+      id: 'ev-tpl',
+      name: 'Turno con plantilla',
+      netRate: 10,
+      hasUnpaidBreak: true,
+      defaultBreakMinutes: 30,
+      quickTemplates: [
+        {
+          id: 'tpl-1',
+          label: 'Tarde',
+          startTime: '15:00',
+          endTime: '20:30', // 5h 30m raw - 30m break = 5h (300m) -> 50 €
+          rateType: 'normal',
+        },
+      ],
+    };
+
+    // Historical average across multiple months (Oct + Nov): 4h (60€) and 6h (90€) -> avg 5h (300m) and 75€
+    const historicalShifts: ShiftRecord[] = [
+      makeShift('s-oct', eventA, '2026-10-12', '10:00', '14:00'),
+      makeShift('s-nov', eventA, '2026-11-03', '10:00', '16:00'),
+    ];
+    const fromHistory = computeEventShiftAverage('ev-a', historicalShifts, [
+      eventA,
+      eventB,
+      eventWithTemplate,
+    ]);
+    expect(fromHistory).toEqual({
+      eventId: 'ev-a',
+      eventName: 'Sonido Eventos',
+      color: 'blue',
+      avgMinutes: 300,
+      avgNetAmount: 75,
+      source: 'history',
+      sampleShiftsCount: 2,
+    });
+
+    // No history, has template -> 300m * 10€/h = 50€
+    const fromTemplate = computeEventShiftAverage('ev-tpl', historicalShifts, [
+      eventA,
+      eventB,
+      eventWithTemplate,
+    ]);
+    expect(fromTemplate).toEqual({
+      eventId: 'ev-tpl',
+      eventName: 'Turno con plantilla',
+      color: 'blue',
+      avgMinutes: 300,
+      avgNetAmount: 50,
+      source: 'template',
+      sampleShiftsCount: 0,
+    });
+
+    // No history, no template -> default 6h (360m) * 12€/h = 72€
+    const fromDefault = computeEventShiftAverage('ev-b', historicalShifts, [
+      eventA,
+      eventB,
+      eventWithTemplate,
+    ]);
+    expect(fromDefault).toEqual({
+      eventId: 'ev-b',
+      eventName: 'Logística Nocturna',
+      color: 'emerald',
+      avgMinutes: 360,
+      avgNetAmount: 72,
+      source: 'default',
+      sampleShiftsCount: 0,
+    });
+  });
+
+  it('uses exact sum of earned + confirmed future + pending scheduled days without inflating by free days or altering real totals (AC07, AC09)', () => {
+    const settings: AppSettings = {
+      cycleStartDay: 1,
+      monthlyGoalNetEuros: 800,
+      monthlyGoalHours: 50,
+      monthlyGoalOverrides: {},
+    };
+    const decCycle = getCycleForDate('2026-12-09', 1); // 31 days
+
+    // Worked first 6 days of December (4h each = 60€/shift -> 360€ earned, 24h worked)
+    const workedShifts: ShiftRecord[] = [
+      makeShift('s1', eventA, '2026-12-01', '10:00', '14:00'),
+      makeShift('s2', eventA, '2026-12-02', '10:00', '14:00'),
+      makeShift('s3', eventA, '2026-12-03', '10:00', '14:00'),
+      makeShift('s4', eventA, '2026-12-04', '10:00', '14:00'),
+      makeShift('s5', eventA, '2026-12-05', '10:00', '14:00'),
+      makeShift('s6', eventA, '2026-12-06', '10:00', '14:00'),
+    ];
+
+    // 3 pending scheduled days left in December (including today 2026-12-09), plus 1 forgotten past scheduled day (2026-12-07)
+    // and 1 already-worked duplicate (2026-12-06) that must be ignored defensively
+    const scheduled: ScheduledShift[] = [
+      { id: 'sc-worked', eventId: 'ev-a', date: '2026-12-06', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'sc-past', eventId: 'ev-a', date: '2026-12-07', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'sc-today', eventId: 'ev-a', date: '2026-12-09', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'sc-fut1', eventId: 'ev-a', date: '2026-12-18', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'sc-fut2', eventId: 'ev-a', date: '2026-12-27', createdAt: '2026-12-01T00:00:00Z' },
+      { id: 'sc-jan', eventId: 'ev-a', date: '2027-01-05', createdAt: '2026-12-01T00:00:00Z' },
+    ];
+
+    const analytics = computeCycleAnalytics({
+      cycle: decCycle,
+      allShifts: workedShifts,
+      events: [eventA],
+      settings,
+      scheduledShifts: scheduled,
+      referenceDate: '2026-12-09',
+    });
+
+    // AC07: Real totals are NOT altered by scheduled days
+    expect(analytics.totalShifts).toBe(6);
+    expect(analytics.totalNetEarned).toBe(360);
+    expect(analytics.totalBillableMinutes).toBe(1440);
+    expect(analytics.workedDaysCount).toBe(6);
+
+    // AC09: Projection uses exact sum (360€ earned + 3 * 60€ planned = 540€), NOT daily pace (360/9 * 31 = 1240€)
+    expect(analytics.predictions.projectionBasis).toBe('planned');
+    expect(analytics.predictions.plannedDaysCount).toBe(3);
+    expect(analytics.predictions.plannedDaysEstimatedNet).toBe(180);
+    expect(analytics.predictions.plannedDaysEstimatedMinutes).toBe(720);
+    expect(analytics.predictions.projectedTotalNet).toBe(540);
+    expect(analytics.predictions.projectedTotalMinutes).toBe(2160);
+    expect(analytics.predictions.plannedEventSummaries).toHaveLength(1);
+    expect(analytics.predictions.plannedEventSummaries[0].sampleShiftsCount).toBe(6);
+
+    // Future cycle (Jan 2027) projects its scheduled day using December's historical average (60€)
+    const janCycle = getCycleForDate('2027-01-10', 1);
+    const janAnalytics = computeCycleAnalytics({
+      cycle: janCycle,
+      allShifts: workedShifts,
+      events: [eventA],
+      settings,
+      scheduledShifts: scheduled,
+      referenceDate: '2026-12-09',
+    });
+    expect(janAnalytics.predictions.cyclePhase).toBe('future');
+    expect(janAnalytics.predictions.projectionBasis).toBe('planned');
+    expect(janAnalytics.predictions.plannedDaysCount).toBe(1);
+    expect(janAnalytics.predictions.projectedTotalNet).toBe(60);
+
+    // Past cycle ignores unconfirmed scheduled days
+    const pastDecAnalytics = computeCycleAnalytics({
+      cycle: decCycle,
+      allShifts: workedShifts,
+      events: [eventA],
+      settings,
+      scheduledShifts: scheduled,
+      referenceDate: '2027-01-05',
+    });
+    expect(pastDecAnalytics.predictions.cyclePhase).toBe('past');
+    expect(pastDecAnalytics.predictions.plannedDaysCount).toBe(0);
+    expect(pastDecAnalytics.predictions.projectedTotalNet).toBe(360);
   });
 });

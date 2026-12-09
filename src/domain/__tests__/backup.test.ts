@@ -265,4 +265,70 @@ describe('backup validation, merge & exporters (T-01)', () => {
     expect(emptyCsv).toContain('Tarifa media neta (€/h);0,00');
     expect(emptyTxt).toContain('0,00 €/h');
   });
+
+  it('validates, exports, and merges scheduledShifts while keeping backward compatibility with backups lacking scheduledShifts (AC10)', () => {
+    const legacyWithoutScheduled = {
+      version: 1,
+      exportedAt: '2026-05-11T10:00:00.000Z',
+      events: [sampleEvent],
+      shifts: [],
+      settings: sampleSettings,
+    };
+    const legacyRes = validateBackupJson(JSON.stringify(legacyWithoutScheduled));
+    expect(legacyRes.ok).toBe(true);
+    if (legacyRes.ok) {
+      expect(legacyRes.data.scheduledShifts).toEqual([]);
+    }
+
+    // Rejects malformed scheduledShifts
+    const badScheduledArray = {
+      ...legacyWithoutScheduled,
+      scheduledShifts: 'not-an-array',
+    };
+    expect(validateBackupJson(JSON.stringify(badScheduledArray)).ok).toBe(false);
+
+    const badScheduledDate = {
+      ...legacyWithoutScheduled,
+      scheduledShifts: [
+        { id: 'sc-bad', eventId: 'ev-1', date: '2026-02-30', createdAt: '2026-05-01T00:00:00Z' },
+      ],
+    };
+    expect(validateBackupJson(JSON.stringify(badScheduledDate)).ok).toBe(false);
+
+    // Exports & validates scheduledShifts deduplicating (eventId, date)
+    const exported = buildBackupDatabase({
+      events: [sampleEvent],
+      shifts: [createSampleShift('s-1', '2026-05-10')],
+      scheduledShifts: [
+        { id: 'sc-1', eventId: 'ev-1', date: '2026-05-18', createdAt: '2026-05-01T00:00:00Z' },
+        { id: 'sc-dup', eventId: 'ev-1', date: '2026-05-18', createdAt: '2026-05-02T00:00:00Z' },
+        { id: 'sc-2', eventId: 'ev-1', date: '2026-05-22', createdAt: '2026-05-01T00:00:00Z' },
+      ],
+      settings: sampleSettings,
+    });
+    const validated = validateBackupJson(JSON.stringify(exported));
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.data.scheduledShifts).toHaveLength(2);
+
+    // Merges scheduledShifts deduplicating and dropping any already-worked (eventId, date)
+    const merged = mergeDatabases(
+      {
+        events: [sampleEvent],
+        shifts: [],
+        scheduledShifts: [
+          { id: 'sc-local-worked', eventId: 'ev-1', date: '2026-05-10', createdAt: '2026-05-01T00:00:00Z' },
+          { id: 'sc-local-keep', eventId: 'ev-1', date: '2026-05-25', createdAt: '2026-05-01T00:00:00Z' },
+          { id: 'sc-local-same', eventId: 'ev-1', date: '2026-05-18', createdAt: '2026-05-01T00:00:00Z' },
+        ],
+        settings: sampleSettings,
+      },
+      validated.data
+    );
+    expect(merged.scheduledShifts.map((s) => s.date)).toEqual([
+      '2026-05-18',
+      '2026-05-22',
+      '2026-05-25',
+    ]);
+  });
 });

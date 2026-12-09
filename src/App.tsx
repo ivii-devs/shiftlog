@@ -22,6 +22,7 @@ import { useShiftStore } from './store/useShiftStore';
 export const App: React.FC = () => {
   const events = useShiftStore((s) => s.events);
   const shifts = useShiftStore((s) => s.shifts);
+  const scheduledShifts = useShiftStore((s) => s.scheduledShifts);
   const settings = useShiftStore((s) => s.settings);
   const activeCycleAnchor = useShiftStore((s) => s.activeCycleAnchor);
 
@@ -29,6 +30,9 @@ export const App: React.FC = () => {
   const [shiftFormOpen, setShiftFormOpen] = useState(false);
   const [editingShift, setEditingShift] = useState<ShiftRecord | null>(null);
   const [initialShiftDate, setInitialShiftDate] = useState<string | undefined>(
+    undefined
+  );
+  const [initialShiftEventId, setInitialShiftEventId] = useState<string | undefined>(
     undefined
   );
 
@@ -69,8 +73,9 @@ export const App: React.FC = () => {
         allShifts: shifts,
         events,
         settings,
+        scheduledShifts,
       }),
-    [activeCycle, shifts, events, settings]
+    [activeCycle, shifts, events, settings, scheduledShifts]
   );
 
   const exportShifts = useMemo(() => {
@@ -96,11 +101,20 @@ export const App: React.FC = () => {
   const handleOpenNewShift = () => {
     setEditingShift(null);
     setInitialShiftDate(undefined);
+    setInitialShiftEventId(undefined);
     setShiftFormOpen(true);
   };
 
   const handleOpenNewShiftOnDate = (dateStr: string) => {
     setEditingShift(null);
+    setInitialShiftDate(dateStr);
+    setInitialShiftEventId(undefined);
+    setShiftFormOpen(true);
+  };
+
+  const handleCompleteScheduledShift = (eventId: string, dateStr: string) => {
+    setEditingShift(null);
+    setInitialShiftEventId(eventId);
     setInitialShiftDate(dateStr);
     setShiftFormOpen(true);
   };
@@ -108,6 +122,7 @@ export const App: React.FC = () => {
   const handleEditShift = (shift: ShiftRecord) => {
     setEditingShift(shift);
     setInitialShiftDate(undefined);
+    setInitialShiftEventId(undefined);
     setShiftFormOpen(true);
   };
 
@@ -148,6 +163,8 @@ export const App: React.FC = () => {
             onAddShiftOnDate={handleOpenNewShiftOnDate}
             onEditShift={handleEditShift}
             onRepeatShift={handleRepeatShift}
+            onCompleteScheduledShift={handleCompleteScheduledShift}
+            onGoToEvents={() => setActiveTab('settings')}
           />
         )}
 
@@ -171,6 +188,7 @@ export const App: React.FC = () => {
         onOpenChange={setShiftFormOpen}
         editingShift={editingShift}
         initialDate={initialShiftDate}
+        initialEventId={initialShiftEventId}
         onGoToEvents={() => setActiveTab('settings')}
       />
 

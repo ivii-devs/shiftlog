@@ -250,5 +250,84 @@ describe('useShiftStore state, actions, monthly goals & migration', () => {
     expect(hydratedWithMalformedOverrides.settings.monthlyGoalOverrides).toEqual({
       '2026-11': { netEuros: 725, hours: null },
     });
+    expect(hydrated.scheduledShifts).toEqual([]);
+  });
+
+  it('schedules dates in bulk per event, replaces matching reminder when real shift is added, and cleans up on deleteEvent (AC02, AC06, AC10)', () => {
+    const store = useShiftStore.getState();
+
+    // Schedule multiple dates for event 1 (with duplicate & invalid date ignored)
+    const created1 = store.setScheduledDatesForEvent('ev-test-1', [
+      '2026-12-20',
+      '2026-12-15',
+      '2026-12-15',
+      '2026-02-30',
+      '2027-01-04',
+    ]);
+    expect(created1.map((s) => s.date)).toEqual(['2026-12-15', '2026-12-20', '2027-01-04']);
+
+    // Schedule same date for event 2 (allowed across different events)
+    store.setScheduledDatesForEvent('ev-test-2', ['2026-12-15', '2026-12-22']);
+    expect(useShiftStore.getState().scheduledShifts).toHaveLength(5);
+
+    // Updating event 1 dates keeps event 2 untouched
+    useShiftStore.getState().setScheduledDatesForEvent('ev-test-1', [
+      '2026-12-15',
+      '2026-12-28',
+    ]);
+    expect(
+      useShiftStore
+        .getState()
+        .scheduledShifts.filter((s) => s.eventId === 'ev-test-1')
+        .map((s) => s.date)
+    ).toEqual(['2026-12-15', '2026-12-28']);
+    expect(
+      useShiftStore
+        .getState()
+        .scheduledShifts.filter((s) => s.eventId === 'ev-test-2')
+        .map((s) => s.date)
+    ).toEqual(['2026-12-15', '2026-12-22']);
+
+    // Adding a real shift for ev-test-1 on 2026-12-15 auto-removes ONLY ev-test-1's reminder on that date
+    useShiftStore.getState().addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-15',
+      startTime: '09:00',
+      endTime: '14:00',
+      breakMinutes: 0,
+    });
+    expect(
+      useShiftStore
+        .getState()
+        .scheduledShifts.filter((s) => s.eventId === 'ev-test-1')
+        .map((s) => s.date)
+    ).toEqual(['2026-12-28']);
+    expect(
+      useShiftStore
+        .getState()
+        .scheduledShifts.filter((s) => s.eventId === 'ev-test-2')
+        .map((s) => s.date)
+    ).toEqual(['2026-12-15', '2026-12-22']);
+
+    // Individual removal works
+    const toRemove = useShiftStore
+      .getState()
+      .scheduledShifts.find((s) => s.eventId === 'ev-test-2' && s.date === '2026-12-15');
+    expect(toRemove).toBeDefined();
+    if (toRemove) {
+      useShiftStore.getState().removeScheduledShift(toRemove.id);
+    }
+    expect(
+      useShiftStore
+        .getState()
+        .scheduledShifts.filter((s) => s.eventId === 'ev-test-2')
+        .map((s) => s.date)
+    ).toEqual(['2026-12-22']);
+
+    // Deleting an event removes its remaining scheduled shifts
+    useShiftStore.getState().deleteEvent('ev-test-2');
+    expect(
+      useShiftStore.getState().scheduledShifts.filter((s) => s.eventId === 'ev-test-2')
+    ).toEqual([]);
   });
 });

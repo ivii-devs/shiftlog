@@ -12,7 +12,6 @@ import {
   getTodayIsoLocal,
 } from '../../domain/formatters';
 import {
-  ROUNDING_MODE_LABELS,
   SHIFT_RATE_LABELS,
   type ShiftRateType,
   type ShiftRecord,
@@ -25,6 +24,7 @@ interface ShiftFormSheetProps {
   onOpenChange: (open: boolean) => void;
   editingShift?: ShiftRecord | null;
   initialDate?: string;
+  initialEventId?: string;
   onGoToEvents?: () => void;
 }
 
@@ -33,6 +33,7 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
   onOpenChange,
   editingShift = null,
   initialDate,
+  initialEventId,
   onGoToEvents,
 }) => {
   const events = useShiftStore((s) => s.events);
@@ -73,14 +74,17 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
       setExpenseAdjustment(String(editingShift.expenseAdjustment));
       setNote(editingShift.note);
     } else {
-      const firstActive = selectableEvents[0];
-      setEventId(firstActive?.id ?? '');
+      const preferredEvent =
+        (initialEventId
+          ? selectableEvents.find((ev) => ev.id === initialEventId)
+          : undefined) ?? selectableEvents[0];
+      setEventId(preferredEvent?.id ?? '');
       setDate(initialDate ?? getTodayIsoLocal());
       setStartTime('08:00');
       setEndTime('16:00');
       setBreakMinutes(
-        firstActive && firstActive.hasUnpaidBreak
-          ? String(firstActive.defaultBreakMinutes)
+        preferredEvent && preferredEvent.hasUnpaidBreak
+          ? String(preferredEvent.defaultBreakMinutes)
           : '0'
       );
       setRateType('normal');
@@ -88,7 +92,7 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
       setExpenseAdjustment('0');
       setNote('');
     }
-  }, [open, editingShift, initialDate, selectableEvents]);
+  }, [open, editingShift, initialDate, initialEventId, selectableEvents]);
 
   const selectedEvent = events.find((e) => e.id === eventId);
 
@@ -203,7 +207,6 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
       open={open}
       onOpenChange={onOpenChange}
       title={editingShift ? 'Editar turno' : 'Registrar turno'}
-      description="Introduce el horario y verifica el cálculo neto instantáneo antes de guardar."
       footer={
         <div className="space-y-3">
           {/* Previsualización instantánea en vivo */}
@@ -218,9 +221,6 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
               <div className="font-mono tabular-nums text-xs text-text-muted">
                 {formatHourlyRate(liveSnapshot.netRateSnap)} ·{' '}
                 {formatMultiplier(liveSnapshot.multiplierSnap)}
-                {liveSnapshot.roundingModeSnap !== 'none'
-                  ? ` · ${ROUNDING_MODE_LABELS[liveSnapshot.roundingModeSnap]}`
-                  : ''}
                 {liveSnapshot.minGuaranteedHoursSnap > 0
                   ? ` · Mín. ${liveSnapshot.minGuaranteedHoursSnap}h`
                   : ''}

@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
-import { mergeDatabases, sanitizeShiftRecord } from '../domain/backup';
+import {
+  dedupeScheduledShifts,
+  isValidCalendarDate,
+  mergeDatabases,
+  sanitizeShiftRecord,
+} from '../domain/backup';
 import { calculateShiftTotals, createHistoricalSnapshot } from '../domain/calculations';
 import {
   clampCycleStartDay,
@@ -14,6 +19,7 @@ import type {
   AppSettings,
   CycleWindow,
   MonthlyGoalConfig,
+  ScheduledShift,
   ShiftLogDatabase,
   ShiftRateType,
   ShiftRecord,
@@ -101,6 +107,7 @@ function sanitizeGoalValue(value: number | null | undefined): number | null {
 interface ShiftStoreState {
   events: WorkEvent[];
   shifts: ShiftRecord[];
+  scheduledShifts: ScheduledShift[];
   settings: AppSettings;
   activeCycleAnchor: { year: number; month: number };
   toast: ToastNotice | null;
@@ -130,6 +137,10 @@ interface ShiftStoreState {
   duplicateShiftToDate: (shiftId: string, targetDate: string) => ShiftRecord | null;
   repeatShiftOnDates: (shiftId: string, targetDates: string[]) => ShiftRecord[];
 
+  // Scheduled shift actions
+  setScheduledDatesForEvent: (eventId: string, dates: string[]) => ScheduledShift[];
+  removeScheduledShift: (scheduledShiftId: string) => void;
+
   // Cycle & Settings actions
   updateSettings: (partial: Partial<AppSettings>) => void;
   setCycleGoalOverride: (cycleKey: string, goal: MonthlyGoalConfig) => void;
@@ -143,6 +154,7 @@ interface ShiftStoreState {
   resetStoreForTests: (customState?: {
     events?: WorkEvent[];
     shifts?: ShiftRecord[];
+    scheduledShifts?: ScheduledShift[];
     settings?: AppSettings;
   }) => void;
 
@@ -173,6 +185,36 @@ export function hydratePersistedShiftState(
           sanitizeShiftRecord(raw as ShiftRecord & { paymentStatus?: unknown })
         )
     : currentState.shifts;
+
+  const sanitizedScheduledShifts: ScheduledShift[] = Array.isArray(
+    persisted.scheduledShifts
+  )
+    ? dedupeScheduledShifts(
+        persisted.scheduledShifts
+          .filter(
+            (raw): raw is ScheduledShift =>
+              Boolean(
+                raw &&
+                  typeof raw === 'object' &&
+                  typeof raw.id === 'string' &&
+                  raw.id.trim() !== '' &&
+                  typeof raw.eventId === 'string' &&
+                  raw.eventId.trim() !== '' &&
+                  typeof raw.date === 'string' &&
+                  isValidCalendarDate(raw.date)
+              )
+          )
+          .map((raw) => ({
+            id: raw.id,
+            eventId: raw.eventId,
+            date: raw.date,
+            createdAt:
+              typeof raw.createdAt === 'string' && raw.createdAt.trim() !== ''
+                ? raw.createdAt
+                : new Date().toISOString(),
+          }))
+      )
+    : currentState.scheduledShifts;
 
   const persistedSettings = persisted.settings;
   const sanitizedOverrides: Record<string, MonthlyGoalConfig> = {};
@@ -209,6 +251,7 @@ export function hydratePersistedShiftState(
     ...currentState,
     events: Array.isArray(persisted.events) ? persisted.events : currentState.events,
     shifts: sanitizedShifts,
+    scheduledShifts: sanitizedScheduledShifts,
     settings: mergedSettings,
     activeCycleAnchor: getInitialCycleAnchor(mergedSettings.cycleStartDay),
   };
@@ -219,6 +262,7 @@ export const useShiftStore = create<ShiftStoreState>()(
     (set, get) => ({
       events: DEFAULT_EVENTS,
       shifts: [],
+      scheduledShifts: [],
       settings: { ...DEFAULT_SETTINGS, monthlyGoalOverrides: {} },
       activeCycleAnchor: getInitialCycleAnchor(DEFAULT_SETTINGS.cycleStartDay),
       toast: null,
@@ -263,6 +307,7 @@ export const useShiftStore = create<ShiftStoreState>()(
       deleteEvent: (id) => {
         set((state) => ({
           events: state.events.filter((ev) => ev.id !== id),
+          scheduledShifts: state.scheduledShifts.filter((sc) => sc.eventId !== id),
         }));
       },
 
@@ -308,6 +353,9 @@ export const useShiftStore = create<ShiftStoreState>()(
 
         set((state) => ({
           shifts: [newShift, ...state.shifts],
+          scheduledShifts: state.scheduledShifts.filter(
+            (sc) => !(sc.eventId === newShift.eventId && sc.date === newShift.date)
+          ),
         }));
 
         return newShift;
@@ -392,6 +440,9 @@ export const useShiftStore = create<ShiftStoreState>()(
 
         set((s) => ({
           shifts: s.shifts.map((item) => (item.id === shiftId ? updated : item)),
+          scheduledShifts: s.scheduledShifts.filter(
+            (sc) => !(sc.eventId === updated.eventId && sc.date === updated.date)
+          ),
         }));
 
         return updated;
@@ -422,6 +473,9 @@ export const useShiftStore = create<ShiftStoreState>()(
 
         set((state) => ({
           shifts: [cloned, ...state.shifts],
+          scheduledShifts: state.scheduledShifts.filter(
+            (sc) => !(sc.eventId === cloned.eventId && sc.date === cloned.date)
+          ),
         }));
 
         return cloned;
@@ -441,11 +495,60 @@ export const useShiftStore = create<ShiftStoreState>()(
           createdAt: new Date().toISOString(),
         }));
 
+        const createdDateSet = new Set(uniqueDates);
         set((state) => ({
           shifts: [...created, ...state.shifts],
+          scheduledShifts: state.scheduledShifts.filter(
+            (sc) => !(sc.eventId === source.eventId && createdDateSet.has(sc.date))
+          ),
         }));
 
         return created;
+      },
+
+      setScheduledDatesForEvent: (eventId, dates) => {
+        const state = get();
+        const eventExists = state.events.some((ev) => ev.id === eventId);
+        if (!eventExists) return [];
+
+        const validUniqueDates = Array.from(
+          new Set(dates.filter((d) => isValidCalendarDate(d)))
+        ).sort();
+
+        const existingByDate = new Map<string, ScheduledShift>();
+        for (const sc of state.scheduledShifts) {
+          if (sc.eventId === eventId) {
+            existingByDate.set(sc.date, sc);
+          }
+        }
+
+        const nextForEvent: ScheduledShift[] = validUniqueDates.map((dateStr) => {
+          const prev = existingByDate.get(dateStr);
+          if (prev) return prev;
+          return {
+            id: generateId('sc'),
+            eventId,
+            date: dateStr,
+            createdAt: new Date().toISOString(),
+          };
+        });
+
+        set((s) => ({
+          scheduledShifts: dedupeScheduledShifts([
+            ...s.scheduledShifts.filter((sc) => sc.eventId !== eventId),
+            ...nextForEvent,
+          ]),
+        }));
+
+        return nextForEvent;
+      },
+
+      removeScheduledShift: (scheduledShiftId) => {
+        set((state) => ({
+          scheduledShifts: state.scheduledShifts.filter(
+            (sc) => sc.id !== scheduledShiftId
+          ),
+        }));
       },
 
       updateSettings: (partial) => {
@@ -560,6 +663,7 @@ export const useShiftStore = create<ShiftStoreState>()(
             return {
               events: db.events,
               shifts: db.shifts.map((s) => sanitizeShiftRecord(s)),
+              scheduledShifts: dedupeScheduledShifts(db.scheduledShifts ?? []),
               settings: {
                 ...db.settings,
                 monthlyGoalOverrides: { ...(db.settings.monthlyGoalOverrides ?? {}) },
@@ -571,6 +675,7 @@ export const useShiftStore = create<ShiftStoreState>()(
             {
               events: state.events,
               shifts: state.shifts,
+              scheduledShifts: state.scheduledShifts,
               settings: state.settings,
             },
             db
@@ -578,6 +683,7 @@ export const useShiftStore = create<ShiftStoreState>()(
           return {
             events: merged.events,
             shifts: merged.shifts,
+            scheduledShifts: merged.scheduledShifts,
             settings: merged.settings,
           };
         });
@@ -595,6 +701,7 @@ export const useShiftStore = create<ShiftStoreState>()(
         set({
           events: customState?.events ?? DEFAULT_EVENTS,
           shifts: customState?.shifts ?? [],
+          scheduledShifts: dedupeScheduledShifts(customState?.scheduledShifts ?? []),
           settings,
           activeCycleAnchor: getInitialCycleAnchor(settings.cycleStartDay),
           toast: null,
@@ -621,6 +728,7 @@ export const useShiftStore = create<ShiftStoreState>()(
       partialize: (state) => ({
         events: state.events,
         shifts: state.shifts,
+        scheduledShifts: state.scheduledShifts,
         settings: state.settings,
       }),
       merge: (persistedState, currentState) =>

@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { Plus, Archive, ArchiveRestore, Pencil, Briefcase, Trash2 } from 'lucide-react';
+import {
+  Plus,
+  Archive,
+  ArchiveRestore,
+  Pencil,
+  Briefcase,
+  Trash2,
+  CalendarDays,
+} from 'lucide-react';
 import { formatHourlyRate, formatMultiplier } from '../../domain/formatters';
 import {
   CATEGORY_COLOR_HEX,
@@ -7,11 +15,13 @@ import {
   type WorkEvent,
 } from '../../domain/types';
 import { useShiftStore } from '../../store/useShiftStore';
+import { ScheduleDaysSheet } from '../calendar/ScheduleDaysSheet';
 import { EmptyState } from '../ui/EmptyState';
 import { EventFormSheet } from './EventFormSheet';
 
 export const EventsManagerSection: React.FC = () => {
   const events = useShiftStore((s) => s.events);
+  const scheduledShifts = useShiftStore((s) => s.scheduledShifts);
   const toggleArchiveEvent = useShiftStore((s) => s.toggleArchiveEvent);
   const deleteEvent = useShiftStore((s) => s.deleteEvent);
   const showToast = useShiftStore((s) => s.showToast);
@@ -20,6 +30,10 @@ export const EventsManagerSection: React.FC = () => {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editingEvent, setEditingEvent] = useState<WorkEvent | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [scheduleSheetOpen, setScheduleSheetOpen] = useState(false);
+  const [schedulingEventId, setSchedulingEventId] = useState<string | undefined>(
+    undefined
+  );
 
   const visibleEvents = events.filter((ev) =>
     eventFilter === 'active' ? !ev.archived : ev.archived
@@ -33,6 +47,11 @@ export const EventsManagerSection: React.FC = () => {
   const handleOpenEditEvent = (ev: WorkEvent) => {
     setEditingEvent(ev);
     setSheetOpen(true);
+  };
+
+  const handleOpenScheduleDays = (ev: WorkEvent) => {
+    setSchedulingEventId(ev.id);
+    setScheduleSheetOpen(true);
   };
 
   return (
@@ -105,7 +124,11 @@ export const EventsManagerSection: React.FC = () => {
           </div>
         ) : (
           <div className="divide-y divide-border">
-            {visibleEvents.map((ev) => (
+            {visibleEvents.map((ev) => {
+              const scheduledCount = scheduledShifts.filter(
+                (sc) => sc.eventId === ev.id
+              ).length;
+              return (
               <div
                 key={ev.id}
                 className="flex flex-col justify-between gap-3 p-4 sm:flex-row sm:items-center"
@@ -146,6 +169,9 @@ export const EventsManagerSection: React.FC = () => {
                     {formatMultiplier(ev.multipliers.night)} · Extra{' '}
                     {formatMultiplier(ev.multipliers.overtime)} ·{' '}
                     {ev.quickTemplates.length} plantillas
+                    {scheduledCount > 0
+                      ? ` · ${scheduledCount} ${scheduledCount === 1 ? 'día agendado' : 'días agendados'}`
+                      : ''}
                   </div>
                 </div>
 
@@ -175,6 +201,18 @@ export const EventsManagerSection: React.FC = () => {
                     </>
                   ) : (
                     <>
+                      {!ev.archived && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenScheduleDays(ev)}
+                          aria-label={`Agendar días para ${ev.name}`}
+                          className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-md border border-border-strong bg-surface-muted px-3 text-xs font-medium text-text transition-transform duration-150 hover:bg-selected active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                        >
+                          <CalendarDays className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>Agendar días</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => handleOpenEditEvent(ev)}
@@ -228,7 +266,8 @@ export const EventsManagerSection: React.FC = () => {
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -237,6 +276,12 @@ export const EventsManagerSection: React.FC = () => {
         open={sheetOpen}
         onOpenChange={setSheetOpen}
         editingEvent={editingEvent}
+      />
+
+      <ScheduleDaysSheet
+        open={scheduleSheetOpen}
+        onOpenChange={setScheduleSheetOpen}
+        initialEventId={schedulingEventId}
       />
     </>
   );

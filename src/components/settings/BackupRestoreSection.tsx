@@ -22,6 +22,7 @@ function readFileText(file: File): Promise<string> {
 export const BackupRestoreSection: React.FC = () => {
   const events = useShiftStore((s) => s.events);
   const shifts = useShiftStore((s) => s.shifts);
+  const scheduledShifts = useShiftStore((s) => s.scheduledShifts);
   const settings = useShiftStore((s) => s.settings);
   const importDatabase = useShiftStore((s) => s.importDatabase);
   const showToast = useShiftStore((s) => s.showToast);
@@ -31,7 +32,7 @@ export const BackupRestoreSection: React.FC = () => {
   const [pendingBackup, setPendingBackup] = useState<ShiftLogDatabase | null>(null);
 
   const handleExportJson = () => {
-    const db = buildBackupDatabase({ events, shifts, settings });
+    const db = buildBackupDatabase({ events, shifts, scheduledShifts, settings });
     const jsonString = JSON.stringify(db, null, 2);
     const filename = `shiftlog-backup-${getTodayIsoLocal()}.json`;
     downloadFile(jsonString, filename, 'application/json;charset=utf-8');
@@ -139,11 +140,28 @@ export const BackupRestoreSection: React.FC = () => {
             <span className="font-mono tabular-nums font-semibold text-text">
               {pendingBackup.events.length}
             </span>{' '}
-            eventos y{' '}
-            <span className="font-mono tabular-nums font-semibold text-text">
-              {pendingBackup.shifts.length}
-            </span>{' '}
-            turnos. Elige cómo deseas aplicar la restauración:
+            {(pendingBackup.scheduledShifts?.length ?? 0) > 0 ? (
+              <>
+                eventos,{' '}
+                <span className="font-mono tabular-nums font-semibold text-text">
+                  {pendingBackup.shifts.length}
+                </span>{' '}
+                turnos y{' '}
+                <span className="font-mono tabular-nums font-semibold text-text">
+                  {pendingBackup.scheduledShifts?.length}
+                </span>{' '}
+                días agendados
+              </>
+            ) : (
+              <>
+                eventos y{' '}
+                <span className="font-mono tabular-nums font-semibold text-text">
+                  {pendingBackup.shifts.length}
+                </span>{' '}
+                turnos
+              </>
+            )}
+            . Elige cómo deseas aplicar la restauración:
           </p>
 
           <div className="mt-3 flex flex-col gap-2 sm:flex-row">

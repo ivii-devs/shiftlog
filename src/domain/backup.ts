@@ -5,6 +5,7 @@ import type {
   CategoryColor,
   MonthlyGoalConfig,
   RoundingMode,
+  ScheduledShift,
   ShiftLogDatabase,
   ShiftRateType,
   ShiftRecord,
@@ -32,7 +33,7 @@ const VALID_RATE_TYPES: Set<ShiftRateType> = new Set([
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const YEAR_MONTH_KEY_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-function isValidCalendarDate(dateStr: string): boolean {
+export function isValidCalendarDate(dateStr: string): boolean {
   if (!ISO_DATE_REGEX.test(dateStr)) return false;
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(y, m - 1, d, 12, 0, 0, 0);
@@ -41,6 +42,20 @@ function isValidCalendarDate(dateStr: string): boolean {
     dt.getMonth() === m - 1 &&
     dt.getDate() === d
   );
+}
+
+export function dedupeScheduledShifts(items: ScheduledShift[]): ScheduledShift[] {
+  const byKey = new Map<string, ScheduledShift>();
+  for (const item of items) {
+    const key = `${item.eventId}|${item.date}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, item);
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return a.eventId.localeCompare(b.eventId);
+  });
 }
 
 function isRecord(val: unknown): val is Record<string, unknown> {
@@ -212,6 +227,62 @@ function validateShift(raw: unknown, index: number): string | null {
   return null;
 }
 
+function validateScheduledShifts(
+  raw: unknown
+):
+  | { ok: true; value: ScheduledShift[] }
+  | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: 'El bloque "scheduledShifts" del archivo debe ser una lista válida.',
+    };
+  }
+
+  const validItems: ScheduledShift[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!isRecord(item)) {
+      return {
+        ok: false,
+        error: `El día agendado en la posición ${i + 1} no es un objeto válido.`,
+      };
+    }
+    if (typeof item.id !== 'string' || item.id.trim() === '') {
+      return {
+        ok: false,
+        error: `El día agendado en la posición ${i + 1} no tiene un identificador válido.`,
+      };
+    }
+    if (typeof item.eventId !== 'string' || item.eventId.trim() === '') {
+      return {
+        ok: false,
+        error: `El día agendado "${item.id}" no tiene un evento asociado válido.`,
+      };
+    }
+    if (typeof item.date !== 'string' || !isValidCalendarDate(item.date)) {
+      return {
+        ok: false,
+        error: `El día agendado "${item.id}" tiene una fecha inválida (formato esperado YYYY-MM-DD).`,
+      };
+    }
+    validItems.push({
+      id: item.id,
+      eventId: item.eventId,
+      date: item.date,
+      createdAt:
+        typeof item.createdAt === 'string' && item.createdAt.trim() !== ''
+          ? item.createdAt
+          : new Date().toISOString(),
+    });
+  }
+
+  return { ok: true, value: dedupeScheduledShifts(validItems) };
+}
+
 function validateMonthlyGoalOverrides(
   raw: unknown
 ):
@@ -328,6 +399,11 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
     return overridesResult;
   }
 
+  const scheduledResult = validateScheduledShifts(parsed.scheduledShifts);
+  if (!scheduledResult.ok) {
+    return scheduledResult;
+  }
+
   for (let i = 0; i < parsed.events.length; i++) {
     const err = validateEvent(parsed.events[i], i);
     if (err) {
@@ -370,15 +446,26 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
           : new Date().toISOString(),
       events: parsed.events as WorkEvent[],
       shifts: sanitizedShifts,
+      scheduledShifts: scheduledResult.value,
       settings: sanitizedSettings,
     },
   };
 }
 
 export function mergeDatabases(
-  current: { events: WorkEvent[]; shifts: ShiftRecord[]; settings: AppSettings },
+  current: {
+    events: WorkEvent[];
+    shifts: ShiftRecord[];
+    scheduledShifts?: ScheduledShift[];
+    settings: AppSettings;
+  },
   incoming: ShiftLogDatabase
-): { events: WorkEvent[]; shifts: ShiftRecord[]; settings: AppSettings } {
+): {
+  events: WorkEvent[];
+  shifts: ShiftRecord[];
+  scheduledShifts: ScheduledShift[];
+  settings: AppSettings;
+} {
   const eventsMap = new Map<string, WorkEvent>();
   for (const ev of current.events) {
     eventsMap.set(ev.id, ev);
@@ -395,6 +482,17 @@ export function mergeDatabases(
     shiftsMap.set(sh.id, sanitizeShiftRecord(sh));
   }
 
+  const mergedShifts = Array.from(shiftsMap.values()).sort((a, b) => {
+    if (a.date !== b.date) return b.date.localeCompare(a.date);
+    return b.startTime.localeCompare(a.startTime);
+  });
+
+  const workedKeys = new Set(mergedShifts.map((s) => `${s.eventId}|${s.date}`));
+  const mergedScheduled = dedupeScheduledShifts([
+    ...(current.scheduledShifts ?? []),
+    ...(incoming.scheduledShifts ?? []),
+  ]).filter((sc) => !workedKeys.has(`${sc.eventId}|${sc.date}`));
+
   const mergedOverrides: Record<string, MonthlyGoalConfig> = {
     ...(incoming.settings.monthlyGoalOverrides ?? {}),
     ...(current.settings.monthlyGoalOverrides ?? {}),
@@ -402,10 +500,8 @@ export function mergeDatabases(
 
   return {
     events: Array.from(eventsMap.values()),
-    shifts: Array.from(shiftsMap.values()).sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      return b.startTime.localeCompare(a.startTime);
-    }),
+    shifts: mergedShifts,
+    scheduledShifts: mergedScheduled,
     settings: {
       cycleStartDay: current.settings.cycleStartDay || incoming.settings.cycleStartDay,
       monthlyGoalNetEuros:
@@ -420,6 +516,7 @@ export function mergeDatabases(
 export function buildBackupDatabase(state: {
   events: WorkEvent[];
   shifts: ShiftRecord[];
+  scheduledShifts?: ScheduledShift[];
   settings: AppSettings;
 }): ShiftLogDatabase {
   return {
@@ -427,6 +524,7 @@ export function buildBackupDatabase(state: {
     exportedAt: new Date().toISOString(),
     events: state.events,
     shifts: state.shifts.map((s) => sanitizeShiftRecord(s)),
+    scheduledShifts: dedupeScheduledShifts(state.scheduledShifts ?? []),
     settings: {
       ...state.settings,
       monthlyGoalOverrides: state.settings.monthlyGoalOverrides ?? {},

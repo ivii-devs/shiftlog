@@ -432,4 +432,148 @@ describe('App UI integration', () => {
         (useShiftStore.getState().shifts.find((s) => s.id === 'sh-legacy-import') ?? {})
     ).toBe(false);
   });
+
+  it('hides descriptive subtitle and rounding label in ShiftFormSheet while preserving rounding calculation (AC01)', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Registrar turno' }));
+
+    // Select event with 15m rounding ("Logística y montaje", 14 €/h, roundingMode: '15m')
+    const eventSelect = await screen.findByLabelText(/Evento o categoría/i);
+    await user.selectOptions(eventSelect, 'ev-test-2');
+
+    expect(
+      screen.queryByText(
+        /Introduce el horario y verifica el cálculo neto instantáneo antes de guardar\./i
+      )
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Redondeo a 15 min/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Redondeo a 30 min/i)).not.toBeInTheDocument();
+
+    // Verify 15m rounding calculation still applies behind the scenes (08:00 - 09:08 -> 1h 15m = 17,50 €)
+    const startInput = screen.getByLabelText(/Hora de entrada/i);
+    const endInput = screen.getByLabelText(/Hora de salida/i);
+    await user.clear(startInput);
+    await user.type(startInput, '08:00');
+    await user.clear(endInput);
+    await user.type(endInput, '09:08');
+
+    expect(screen.getByText('1h 15m')).toBeInTheDocument();
+    expect(screen.getByText('17,50 €')).toBeInTheDocument();
+  });
+
+  it('schedules days in bulk from Calendario and Ajustes > Eventos, renders reminders, converts via Registrar horario, and isolates real totals (AC02-AC07)', async () => {
+    const user = userEvent.setup();
+    useShiftStore.getState().setCycleForDate('2026-12-10');
+
+    render(<App />);
+
+    // 1) Schedule days from Calendario (multi-day selection)
+    await user.click(screen.getByRole('button', { name: 'Calendario' }));
+    expect(screen.getByText('Agendado')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Agendar días' }));
+    await user.click(await screen.findByRole('button', { name: 'Agendar fecha 2026-12-18' }));
+    await user.click(screen.getByRole('button', { name: 'Agendar fecha 2026-12-22' }));
+    await user.click(screen.getByRole('button', { name: /Guardar agenda \(2 días\)/i }));
+
+    expect(useShiftStore.getState().scheduledShifts).toHaveLength(2);
+
+    // Calendar cell shows data-has-scheduled="true" and agenda shows "Agendado · Sin horario"
+    const day18Cell = screen.getByRole('button', { name: /Día 18,.*1 turno agendado/i });
+    expect(day18Cell).toHaveAttribute('data-has-scheduled', 'true');
+    expect(screen.getAllByText('Agendado · Sin horario')).toHaveLength(2);
+
+    // Selecting day 18 updates quick bar with scheduled summary
+    await user.click(day18Cell);
+    const quickBar = screen.getByRole('region', { name: /Día seleccionado 2026-12-18/i });
+    expect(within(quickBar).getByText(/agendado sin horario/i)).toBeInTheDocument();
+
+    // 2) Isolation check (AC07): Turnos still shows empty state & 0,00 € real totals
+    await user.click(screen.getByRole('button', { name: 'Turnos' }));
+    expect(screen.getByText('Aún no hay turnos en este ciclo')).toBeInTheDocument();
+
+    // 3) Access from Ajustes > Eventos preselected for ev-test-2
+    await user.click(screen.getByRole('button', { name: 'Ajustes' }));
+    await user.click(
+      screen.getByRole('button', { name: /Agendar días para Logística y montaje/i })
+    );
+    const scheduleSelect = await screen.findByLabelText('Evento');
+    expect((scheduleSelect as HTMLSelectElement).value).toBe('ev-test-2');
+    await user.click(screen.getByRole('button', { name: 'Agendar fecha 2026-12-26' }));
+    await user.click(screen.getByRole('button', { name: /Guardar agenda \(1 día\)/i }));
+    expect(useShiftStore.getState().scheduledShifts).toHaveLength(3);
+
+    // 4) Back in Calendario: remove one reminder individually and convert another via Registrar horario
+    await user.click(screen.getByRole('button', { name: 'Calendario' }));
+    await user.click(
+      screen.getByRole('button', {
+        name: /Quitar día agendado de Eventos y catering el 2026-12-22/i,
+      })
+    );
+    expect(useShiftStore.getState().scheduledShifts).toHaveLength(2);
+
+    await user.click(
+      screen.getByRole('button', {
+        name: /Registrar horario de Logística y montaje el 2026-12-26/i,
+      })
+    );
+    const formEventSelect = (await screen.findByLabelText(
+      /Evento o categoría/i
+    )) as HTMLSelectElement;
+    const formDateInput = screen.getByLabelText(/Fecha de inicio/i) as HTMLInputElement;
+    expect(formEventSelect.value).toBe('ev-test-2');
+    expect(formDateInput.value).toBe('2026-12-26');
+
+    await user.click(screen.getByRole('button', { name: 'Guardar turno' }));
+
+    // Reminder for (ev-test-2, 2026-12-26) was automatically replaced by the real shift
+    expect(useShiftStore.getState().shifts).toHaveLength(1);
+    expect(useShiftStore.getState().scheduledShifts).toHaveLength(1);
+    expect(useShiftStore.getState().scheduledShifts[0].date).toBe('2026-12-18');
+  });
+
+  it('displays scheduled-day average breakdown and exact projection in PredictionsView (AC08, AC09)', () => {
+    const state = useShiftStore.getState();
+    // 2 historical shifts of ev-test-1: 4h (50 €) and 6h (75 €) -> avg 5h (300m), 62,50 €/turno
+    useShiftStore.getState().addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-02',
+      startTime: '10:00',
+      endTime: '14:00',
+      breakMinutes: 0,
+    });
+    useShiftStore.getState().addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-05',
+      startTime: '10:00',
+      endTime: '16:00',
+      breakMinutes: 0,
+    });
+    useShiftStore
+      .getState()
+      .setScheduledDatesForEvent('ev-test-1', ['2026-12-15', '2026-12-20']);
+
+    const nextState = useShiftStore.getState();
+    const analytics = computeCycleAnalytics({
+      cycle: getCycleForDate('2026-12-09', 1),
+      allShifts: nextState.shifts,
+      events: nextState.events,
+      settings: state.settings,
+      scheduledShifts: nextState.scheduledShifts,
+      referenceDate: '2026-12-09',
+    });
+
+    render(<PredictionsView analytics={analytics} events={nextState.events} />);
+
+    expect(
+      screen.getByText(/Proyección basada en tus días agendados y la media histórica por evento\./i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Días agendados (2)')).toBeInTheDocument();
+    expect(screen.getByText('~125,00 €')).toBeInTheDocument();
+    expect(screen.getByText('250,00 €')).toBeInTheDocument();
+    expect(screen.getByText('Media aplicada a los días agendados')).toBeInTheDocument();
+    expect(screen.getByText(/media de 2 turnos/i)).toBeInTheDocument();
+  });
 });

@@ -118,6 +118,13 @@ export interface ShiftRecord {
   createdAt: string;
 }
 
+export interface ScheduledShift {
+  id: string;
+  eventId: string;
+  date: string;
+  createdAt: string;
+}
+
 export interface MonthlyGoalConfig {
   netEuros: number | null;
   hours: number | null;
@@ -135,6 +142,7 @@ export interface ShiftLogDatabase {
   exportedAt: string;
   events: WorkEvent[];
   shifts: ShiftRecord[];
+  scheduledShifts?: ScheduledShift[];
   settings: AppSettings;
 }
 

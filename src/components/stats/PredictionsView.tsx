@@ -13,6 +13,7 @@ import {
   round2,
 } from '../../domain/formatters';
 import {
+  CATEGORY_COLOR_HEX,
   SHIFT_RATE_LABELS,
   type ShiftRateType,
   type WorkEvent,
@@ -164,6 +165,25 @@ export const PredictionsView: React.FC<PredictionsViewProps> = ({
   const hasAnyGoal =
     analytics.goalEurosTarget !== null || analytics.goalHoursTarget !== null;
 
+  const projectionSubtitle =
+    predictions.projectionBasis === 'planned'
+      ? 'Proyección basada en tus días agendados y la media histórica por evento.'
+      : predictions.projectionBasis === 'closed'
+        ? 'Resumen final de los turnos registrados en este ciclo cerrado.'
+        : predictions.projectionBasis === 'future'
+          ? 'Resumen de turnos confirmados o agendados para este ciclo.'
+          : 'Estimación basada en tu ritmo diario real y los turnos ya agendados.';
+
+  const hasPlannedDays = predictions.plannedDaysCount > 0;
+  const hasConfirmedFuture = predictions.scheduledFutureShiftsCount > 0;
+  const combinedUpcomingCount =
+    predictions.scheduledFutureShiftsCount + predictions.plannedDaysCount;
+  const combinedUpcomingNet = round2(
+    predictions.scheduledFutureNet + predictions.plannedDaysEstimatedNet
+  );
+  const combinedUpcomingMinutes =
+    predictions.scheduledFutureMinutes + predictions.plannedDaysEstimatedMinutes;
+
   return (
     <div className="space-y-4">
       {/* 1. Proyección al cierre del ciclo */}
@@ -177,7 +197,7 @@ export const PredictionsView: React.FC<PredictionsViewProps> = ({
               Proyección al cierre ({analytics.cycle.label})
             </h2>
             <p className="mt-0.5 text-xs text-text-secondary">
-              Estimación basada en tu ritmo diario real y los turnos ya agendados.
+              {projectionSubtitle}
             </p>
           </div>
           <span
@@ -222,14 +242,28 @@ export const PredictionsView: React.FC<PredictionsViewProps> = ({
 
           <div className="rounded-md border border-border bg-surface-muted p-3">
             <div className="text-xs font-medium text-text-secondary">
-              Turnos ya agendados ({predictions.scheduledFutureShiftsCount})
+              {hasPlannedDays && !hasConfirmedFuture
+                ? `Días agendados (${predictions.plannedDaysCount})`
+                : hasPlannedDays && hasConfirmedFuture
+                  ? `Pendiente agendado (${combinedUpcomingCount})`
+                  : `Turnos ya agendados (${predictions.scheduledFutureShiftsCount})`}
             </div>
             <div className="font-mono tabular-nums mt-1 text-lg font-semibold text-blue-500">
-              {formatCurrency(predictions.scheduledFutureNet)}
+              {hasPlannedDays
+                ? `~${formatCurrency(combinedUpcomingNet)}`
+                : formatCurrency(predictions.scheduledFutureNet)}
             </div>
             <div className="font-mono tabular-nums mt-0.5 text-xs text-text-muted">
-              {formatMinutes(predictions.scheduledFutureMinutes)}
+              {hasPlannedDays
+                ? `~${formatMinutes(combinedUpcomingMinutes)}`
+                : formatMinutes(predictions.scheduledFutureMinutes)}
             </div>
+            {hasPlannedDays && hasConfirmedFuture && (
+              <div className="font-mono tabular-nums mt-1 text-xs text-text-secondary">
+                {predictions.scheduledFutureShiftsCount} con horario ·{' '}
+                {predictions.plannedDaysCount} sin horario
+              </div>
+            )}
           </div>
 
           <div className="rounded-md border border-success-line bg-success-quiet p-3">
@@ -244,6 +278,53 @@ export const PredictionsView: React.FC<PredictionsViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Desglose transparente de la media aplicada a los días agendados */}
+        {predictions.plannedEventSummaries.length > 0 && (
+          <div className="mt-3 rounded-md border border-border bg-surface-muted p-3">
+            <div className="text-xs font-medium text-text-secondary">
+              Media aplicada a los días agendados
+            </div>
+            <div className="mt-2 divide-y divide-border">
+              {predictions.plannedEventSummaries.map((item) => {
+                const sourceText =
+                  item.source === 'history'
+                    ? `media de ${item.sampleShiftsCount} ${
+                        item.sampleShiftsCount === 1 ? 'turno' : 'turnos'
+                      }`
+                    : item.source === 'template'
+                      ? 'según plantilla'
+                      : 'estimación base 6h';
+                return (
+                  <div
+                    key={item.eventId}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-sm border-2"
+                        style={{ borderColor: CATEGORY_COLOR_HEX[item.color] }}
+                      />
+                      <span className="truncate font-medium text-text">
+                        {item.eventName}
+                      </span>
+                      <span className="font-mono tabular-nums text-text-secondary">
+                        ({item.daysCount} {item.daysCount === 1 ? 'día' : 'días'})
+                      </span>
+                    </div>
+                    <div className="font-mono tabular-nums text-text-secondary">
+                      <span className="text-text">
+                        {formatMinutes(item.avgMinutesPerShift)} ·{' '}
+                        {formatCurrency(item.avgNetPerShift)}/turno
+                      </span>{' '}
+                      <span className="font-sans text-text-muted">({sourceText})</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 2. Ritmo necesario para alcanzar las metas */}
