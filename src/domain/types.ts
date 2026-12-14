@@ -38,6 +38,7 @@ export const CATEGORY_COLOR_HEX: Record<CategoryColor, string> = {
 
 export type RoundingMode = 'none' | '15m' | '30m';
 export type ShiftRateType = 'normal' | 'holiday' | 'night' | 'overtime';
+export type EventRateMode = 'net' | 'gross_withholding';
 
 export const SHIFT_RATE_LABELS: Record<ShiftRateType, string> = {
   normal: 'Normal',
@@ -65,8 +66,10 @@ export interface WorkEvent {
   id: string;
   name: string;
   color: CategoryColor;
+  rateMode?: EventRateMode;
   netRate: number;
   grossRate?: number;
+  withholdingPct?: number;
   hasUnpaidBreak: boolean;
   defaultBreakMinutes: number;
   minGuaranteedHours: number;
@@ -87,6 +90,7 @@ export interface ShiftHistoricalSnapshot {
   eventColorSnap: CategoryColor;
   netRateSnap: number;
   grossRateSnap: number;
+  withholdingPctSnap?: number;
   multiplierSnap: number;
   roundingModeSnap: RoundingMode;
   minGuaranteedHoursSnap: number;
@@ -125,6 +129,14 @@ export interface ScheduledShift {
   createdAt: string;
 }
 
+export interface CyclePayrollRecord {
+  id: string;
+  eventId: string;
+  cycleKey: string;
+  realNetAmount: number;
+  updatedAt: string;
+}
+
 export interface MonthlyGoalConfig {
   netEuros: number | null;
   hours: number | null;
@@ -143,6 +155,7 @@ export interface ShiftLogDatabase {
   events: WorkEvent[];
   shifts: ShiftRecord[];
   scheduledShifts?: ScheduledShift[];
+  cyclePayrolls?: CyclePayrollRecord[];
   settings: AppSettings;
 }
 

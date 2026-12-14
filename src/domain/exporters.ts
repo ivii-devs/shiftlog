@@ -88,6 +88,15 @@ export function generateCycleCsv(
   rows.push(
     `Tarifa media neta (€/h);${formatDecimalEs(analytics.actualHourlyNetRate, 2)}`
   );
+  if (analytics.payrollReference) {
+    const labelSuffix = analytics.payrollReference.isPartial ? ' (parcial)' : '';
+    rows.push(
+      `Cobro real nómina${labelSuffix} (€);${formatDecimalEs(analytics.payrollReference.totalRealNet, 2)}`
+    );
+    rows.push(
+      `Desviación frente a estimado (€);${formatDecimalEs(analytics.payrollReference.totalDeviation, 2)}`
+    );
+  }
 
   return BOM + rows.join('\r\n');
 }
@@ -115,6 +124,12 @@ export function generateCycleTxtReport(
   lines.push(
     `Tarifa media neta:    ${formatHourlyRate(analytics.actualHourlyNetRate)}`
   );
+  if (analytics.payrollReference) {
+    const partialTag = analytics.payrollReference.isPartial ? ', parcial' : '';
+    lines.push(
+      `Cobro real nómina:    ${formatCurrency(analytics.payrollReference.totalRealNet)} (desviación ${formatSignedCurrency(analytics.payrollReference.totalDeviation)}${partialTag})`
+    );
+  }
 
   if (analytics.categoryBreakdown.length > 0) {
     lines.push('');

@@ -361,10 +361,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       <span className="font-mono tabular-nums text-xs leading-tight text-emerald-500">
                         {formatMinutes(totalMinutes)}
                       </span>
-                    ) : hasScheduled ? (
-                      <span className="text-xs leading-tight text-text-secondary">
-                        Plan
-                      </span>
                     ) : null}
 
                     {/* Puntos de color de categorías trabajadas y agendadas */}

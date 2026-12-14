@@ -44,6 +44,11 @@ export function round2(value: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
+export function round6(value: number): number {
+  const rounded = Math.round((value + Number.EPSILON) * 1_000_000) / 1_000_000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 export function formatDecimalEs(value: number, decimals = 2): string {
   const safeValue = Number.isFinite(value) ? value : 0;
   const fixed = Math.abs(safeValue).toFixed(decimals);

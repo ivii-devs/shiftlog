@@ -6,6 +6,7 @@ import {
   formatMinutes,
   formatNumericDateEs,
   formatPercentage,
+  formatSignedCurrency,
 } from '../../domain/formatters';
 import { SHIFT_RATE_LABELS, type ShiftRecord } from '../../domain/types';
 
@@ -63,6 +64,27 @@ export const PrintableReport: React.FC<PrintableReportProps> = ({
           </div>
         </div>
       </div>
+
+      {analytics.payrollReference && (
+        <div className="mt-4 flex items-center justify-between border-b pb-4 text-xs">
+          <div>
+            <span className="font-medium">
+              {analytics.payrollReference.isPartial
+                ? 'Cobro real de nómina (parcial, informativo): '
+                : 'Cobro real de nómina (informativo): '}
+            </span>
+            <strong className="font-mono tabular-nums">
+              {formatCurrency(analytics.payrollReference.totalRealNet)}
+            </strong>
+          </div>
+          <div>
+            <span>Desviación frente a estimado: </span>
+            <strong className="font-mono tabular-nums">
+              {formatSignedCurrency(analytics.payrollReference.totalDeviation)}
+            </strong>
+          </div>
+        </div>
+      )}
 
       {analytics.categoryBreakdown.length > 0 && (
         <div className="mt-6">

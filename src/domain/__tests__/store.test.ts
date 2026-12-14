@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { deriveNetRateFromGross } from '../calculations';
+import { getCycleForDate } from '../cycles';
 import { getTodayIsoLocal } from '../formatters';
 import type { WorkEvent } from '../types';
 import {
@@ -329,5 +331,119 @@ describe('useShiftStore state, actions, monthly goals & migration', () => {
     expect(
       useShiftStore.getState().scheduledShifts.filter((s) => s.eventId === 'ev-test-2')
     ).toEqual([]);
+  });
+
+  it('recalculates cycle shifts in batch for one event only and manages cyclePayrolls with deleteEvent cleanup (Feature 04 AC04, AC05, AC08)', () => {
+    const store = useShiftStore.getState();
+
+    // Add shifts across Nov and Dec for ev-test-1, plus Dec for ev-test-2
+    const novShift = store.addShift({
+      eventId: 'ev-test-1',
+      date: '2026-11-10',
+      startTime: '08:00',
+      endTime: '16:00',
+      breakMinutes: 0,
+      note: 'Noviembre',
+    });
+    const decShift1 = store.addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-04',
+      startTime: '08:00',
+      endTime: '16:00',
+      breakMinutes: 0,
+      fixedBonus: 5,
+      note: 'Diciembre normal',
+    });
+    const decShift2 = store.addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-08',
+      startTime: '08:00',
+      endTime: '12:00',
+      breakMinutes: 0,
+      rateType: 'holiday',
+      note: 'Diciembre festivo',
+    });
+    const otherEventShift = store.addShift({
+      eventId: 'ev-test-2',
+      date: '2026-12-04',
+      startTime: '08:00',
+      endTime: '12:00',
+      breakMinutes: 0,
+    });
+
+    const decCycle = getCycleForDate('2026-12-10', 1);
+    const affected = useShiftStore
+      .getState()
+      .recalculateCycleShiftsForEvent('ev-test-1', decCycle, {
+        rateMode: 'gross_withholding',
+        grossRate: 9.81,
+        withholdingPct: 6.5,
+        netRate: deriveNetRateFromGross(9.81, 6.5),
+        multipliers: { normal: 1, holiday: 1.5, night: 1.25, overtime: 1.5 },
+      });
+    expect(affected).toBe(2);
+
+    const shiftsAfter = useShiftStore.getState().shifts;
+    // Nov shift & other event shift remain completely untouched
+    expect(
+      shiftsAfter.find((s) => s.id === novShift?.id)?.computed.totalNetAmount
+    ).toBe(100);
+    expect(
+      shiftsAfter.find((s) => s.id === otherEventShift?.id)?.computed.totalNetAmount
+    ).toBe(56);
+
+    // Dec shifts of ev-test-1 recalculated with new economic rates, keeping bonus, rateType, and notes
+    const updatedDec1 = shiftsAfter.find((s) => s.id === decShift1?.id);
+    expect(updatedDec1?.snapshot.withholdingPctSnap).toBe(6.5);
+    expect(updatedDec1?.fixedBonus).toBe(5);
+    expect(updatedDec1?.note).toBe('Diciembre normal');
+    // 8h * 9.81 * 0.935 = 73.3788 + 5 = 78.38
+    expect(updatedDec1?.computed.totalNetAmount).toBe(78.38);
+
+    const updatedDec2 = shiftsAfter.find((s) => s.id === decShift2?.id);
+    expect(updatedDec2?.rateType).toBe('holiday');
+    // 4h * 9.81 * 1.5 * 0.935 = 55.0341 -> 55.03
+    expect(updatedDec2?.computed.totalNetAmount).toBe(55.03);
+
+    // Cycle payroll upsert, remove, hydration & deleteEvent cascade
+    const saved = useShiftStore.getState().setCyclePayroll('ev-test-1', '2026-12', 135.5);
+    expect(saved?.realNetAmount).toBe(135.5);
+    useShiftStore.getState().setCyclePayroll('ev-test-1', '2026-12', 136.0);
+    expect(useShiftStore.getState().cyclePayrolls).toHaveLength(1);
+    expect(useShiftStore.getState().cyclePayrolls[0].realNetAmount).toBe(136.0);
+
+    useShiftStore.getState().setCyclePayroll('ev-test-2', '2026-12', 60.0);
+    useShiftStore.getState().removeCyclePayroll('ev-test-1', '2026-12');
+    expect(useShiftStore.getState().cyclePayrolls).toHaveLength(1);
+
+    useShiftStore.getState().deleteEvent('ev-test-2');
+    expect(useShiftStore.getState().cyclePayrolls).toEqual([]);
+
+    // Hydration ignores malformed payroll entries and preserves valid ones
+    const hydrated = hydratePersistedShiftState(
+      {
+        events: TEST_EVENTS,
+        shifts: [],
+        cyclePayrolls: [
+          {
+            id: 'pay-ok',
+            eventId: 'ev-test-1',
+            cycleKey: '2026-12',
+            realNetAmount: 490.72,
+            updatedAt: '2026-12-14T00:00:00Z',
+          },
+          {
+            id: 'pay-bad',
+            eventId: 'ev-test-1',
+            cycleKey: 'bad',
+            realNetAmount: -10,
+            updatedAt: '2026-12-14T00:00:00Z',
+          },
+        ],
+      },
+      useShiftStore.getState()
+    );
+    expect(hydrated.cyclePayrolls).toHaveLength(1);
+    expect(hydrated.cyclePayrolls[0].realNetAmount).toBe(490.72);
   });
 });

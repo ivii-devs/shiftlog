@@ -480,9 +480,10 @@ describe('App UI integration', () => {
 
     expect(useShiftStore.getState().scheduledShifts).toHaveLength(2);
 
-    // Calendar cell shows data-has-scheduled="true" and agenda shows "Agendado · Sin horario"
+    // Calendar cell shows data-has-scheduled="true", omits redundant "Plan" text, and agenda shows "Agendado · Sin horario"
     const day18Cell = screen.getByRole('button', { name: /Día 18,.*1 turno agendado/i });
     expect(day18Cell).toHaveAttribute('data-has-scheduled', 'true');
+    expect(within(day18Cell).queryByText(/^Plan$/i)).not.toBeInTheDocument();
     expect(screen.getAllByText('Agendado · Sin horario')).toHaveLength(2);
 
     // Selecting day 18 updates quick bar with scheduled summary
@@ -575,5 +576,160 @@ describe('App UI integration', () => {
     expect(screen.getByText('250,00 €')).toBeInTheDocument();
     expect(screen.getByText('Media aplicada a los días agendados')).toBeInTheDocument();
     expect(screen.getByText(/media de 2 turnos/i)).toBeInTheDocument();
+  });
+
+  it('supports gross + withholding % rate mode, discreet collapsed payroll panel, deduced withholding copy, batch recalculation, and informative payroll reference in Stats (Feature 04 AC01-AC06)', async () => {
+    const user = userEvent.setup();
+    useShiftStore.getState().setCycleForDate('2026-12-10');
+
+    // Configure ev-test-1 with 8.87 net / 9.81 gross and log 2 shifts totaling 10h (gross 98.10 €, net 88.70 €)
+    useShiftStore.getState().updateEvent('ev-test-1', {
+      netRate: 8.87,
+      grossRate: 9.81,
+      hasUnpaidBreak: false,
+      defaultBreakMinutes: 0,
+      minGuaranteedHours: 0,
+    });
+    useShiftStore.getState().addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-03',
+      startTime: '08:00',
+      endTime: '13:00', // 5h -> 44.35 net, 49.05 gross
+      breakMinutes: 0,
+    });
+    useShiftStore.getState().addShift({
+      eventId: 'ev-test-1',
+      date: '2026-12-05',
+      startTime: '08:00',
+      endTime: '13:00', // 5h -> 44.35 net, 49.05 gross
+      breakMinutes: 0,
+    });
+
+    render(<App />);
+
+    // Go to Ajustes > Eventos
+    await user.click(screen.getByRole('button', { name: 'Ajustes' }));
+
+    // AC03: Creating a new event does NOT show the payroll tools panel
+    await user.click(screen.getByRole('button', { name: /Añadir evento/i }));
+    expect(
+      screen.queryByRole('button', { name: /Nómina y ajustes de ciclo/i })
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancelar' }));
+
+    // Edit existing event -> payroll tools panel is present and collapsed by default
+    await user.click(
+      screen.getByRole('button', { name: /Editar Eventos y catering/i })
+    );
+    const payrollToggle = await screen.findByRole('button', {
+      name: /Nómina y ajustes de ciclo/i,
+    });
+    expect(payrollToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByLabelText(/Importe neto real cobrado/i)
+    ).not.toBeInTheDocument();
+
+    // Expand discreet panel
+    await user.click(payrollToggle);
+    expect(payrollToggle).toHaveAttribute('aria-expanded', 'true');
+
+    // AC05: Enter real net received (91.72 € for 98.10 € gross -> deduced 6.50 % withholding, +3.02 € deviation)
+    const realNetInput = screen.getByLabelText(/Importe neto real cobrado/i);
+    await user.type(realNetInput, '91.72');
+
+    expect(screen.getByText('+3,02 €')).toBeInTheDocument();
+    expect(screen.getByText('6,50 %')).toBeInTheDocument();
+
+    // Save real payroll record
+    await user.click(screen.getByRole('button', { name: /Guardar cobro real/i }));
+    expect(useShiftStore.getState().cyclePayrolls).toHaveLength(1);
+    expect(useShiftStore.getState().cyclePayrolls[0].realNetAmount).toBe(91.72);
+
+    // AC05 + AC01: Apply deduced 6.50 % withholding to event form -> switches to Bruto + % retención
+    await user.click(
+      screen.getByRole('button', { name: /Usar 6,50 % en este evento/i })
+    );
+    const withholdingBtn = screen.getByRole('button', {
+      name: 'Bruto + % retención',
+    });
+    expect(withholdingBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(
+      (screen.getByLabelText(/Retención total \(%\)/i) as HTMLInputElement).value
+    ).toBe('6.5');
+
+    // AC04: Batch recalculate preview updates immediately and applies to the 2 shifts of this cycle
+    const payrollPanel = document.getElementById('event-payroll-tools-content');
+    expect(payrollPanel).not.toBeNull();
+    expect(within(payrollPanel!).getByText('91,72 €')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: /Recalcular 2 turnos del ciclo/i })
+    );
+
+    const recalculatedShifts = useShiftStore.getState().shifts;
+    expect(recalculatedShifts).toHaveLength(2);
+    expect(recalculatedShifts[0].snapshot.withholdingPctSnap).toBe(6.5);
+    expect(
+      recalculatedShifts.reduce((acc, s) => acc + s.computed.totalNetAmount, 0)
+    ).toBeCloseTo(91.72, 2);
+
+    // Close event form
+    await user.click(screen.getByRole('button', { name: 'Cancelar' }));
+
+    // AC06: Change saved real payroll to 95.00 € to verify informative-only behavior
+    act(() => {
+      useShiftStore.getState().setCyclePayroll('ev-test-1', '2026-12', 95.0);
+    });
+
+    // Turnos still shows estimated 91,72 €, NOT 95,00 €
+    await user.click(screen.getByRole('button', { name: 'Turnos' }));
+    const summarySection = screen.getByRole('region', {
+      name: /Resumen del ciclo actual/i,
+    });
+    expect(within(summarySection).getAllByText('91,72 €').length).toBeGreaterThan(0);
+    expect(within(summarySection).queryByText('95,00 €')).not.toBeInTheDocument();
+
+    // Estadísticas > Mes actual shows discreet reference row inside GrossVsNetCard
+    await user.click(screen.getByRole('button', { name: 'Estadísticas' }));
+    const grossVsNetSection = screen.getByRole('region', {
+      name: /Comparativa Bruto frente a Neto/i,
+    });
+    expect(
+      within(grossVsNetSection).getByText('Cobro real registrado')
+    ).toBeInTheDocument();
+    expect(within(grossVsNetSection).getByText('95,00 €')).toBeInTheDocument();
+    expect(within(grossVsNetSection).getByText('+3,28 €')).toBeInTheDocument();
+
+    // Removing the payroll record hides the discreet row cleanly
+    act(() => {
+      useShiftStore.getState().removeCyclePayroll('ev-test-1', '2026-12');
+    });
+    expect(
+      within(grossVsNetSection).queryByText(/Cobro real registrado/i)
+    ).not.toBeInTheDocument();
+
+    // AC02: Changing event withholding % later is detected when editing an individual shift
+    act(() => {
+      useShiftStore.getState().updateEvent('ev-test-1', {
+        rateMode: 'gross_withholding',
+        grossRate: 9.81,
+        withholdingPct: 10,
+        netRate: 8.829,
+      });
+    });
+    await user.click(screen.getByRole('button', { name: 'Turnos' }));
+    const editButtons = screen.getAllByRole('button', { name: 'Editar turno' });
+    await user.click(editButtons[0]);
+    const refreshCheckbox = await screen.findByLabelText(
+      /Actualizar este turno a la tarifa actual del evento/i
+    );
+    await user.click(refreshCheckbox);
+    await user.click(screen.getByRole('button', { name: 'Guardar cambios' }));
+
+    const updatedIndividual = useShiftStore.getState().shifts.find(
+      (s) => s.snapshot.withholdingPctSnap === 10
+    );
+    expect(updatedIndividual).toBeDefined();
+    // 5h * 9.81 * 0.90 = 44.145 -> 44.15 €
+    expect(updatedIndividual?.computed.totalNetAmount).toBe(44.15);
   });
 });

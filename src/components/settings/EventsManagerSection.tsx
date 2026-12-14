@@ -8,7 +8,11 @@ import {
   Trash2,
   CalendarDays,
 } from 'lucide-react';
-import { formatHourlyRate, formatMultiplier } from '../../domain/formatters';
+import {
+  formatHourlyRate,
+  formatMultiplier,
+  formatPercentage,
+} from '../../domain/formatters';
 import {
   CATEGORY_COLOR_HEX,
   ROUNDING_MODE_LABELS,
@@ -153,6 +157,12 @@ export const EventsManagerSection: React.FC = () => {
                         Bruto: {formatHourlyRate(ev.grossRate)}
                       </span>
                     )}
+                    {ev.rateMode === 'gross_withholding' &&
+                      ev.withholdingPct !== undefined && (
+                        <span className="text-amber-500">
+                          Ret. {formatPercentage(ev.withholdingPct, 2)}
+                        </span>
+                      )}
                     {ev.hasUnpaidBreak && (
                       <span>Descanso: {ev.defaultBreakMinutes}m</span>
                     )}

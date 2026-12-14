@@ -1,8 +1,11 @@
 import { isValidTimeFormat } from './calculations';
 import { clampCycleStartDay } from './cycles';
+import { round2 } from './formatters';
 import type {
   AppSettings,
   CategoryColor,
+  CyclePayrollRecord,
+  EventRateMode,
   MonthlyGoalConfig,
   RoundingMode,
   ScheduledShift,
@@ -24,6 +27,10 @@ const VALID_COLORS: Set<CategoryColor> = new Set([
 ]);
 
 const VALID_ROUNDING: Set<RoundingMode> = new Set(['none', '15m', '30m']);
+const VALID_EVENT_RATE_MODES: Set<EventRateMode> = new Set([
+  'net',
+  'gross_withholding',
+]);
 const VALID_RATE_TYPES: Set<ShiftRateType> = new Set([
   'normal',
   'holiday',
@@ -54,6 +61,26 @@ export function dedupeScheduledShifts(items: ScheduledShift[]): ScheduledShift[]
   }
   return Array.from(byKey.values()).sort((a, b) => {
     if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return a.eventId.localeCompare(b.eventId);
+  });
+}
+
+export function dedupeCyclePayrolls(
+  items: CyclePayrollRecord[]
+): CyclePayrollRecord[] {
+  const byKey = new Map<string, CyclePayrollRecord>();
+  for (const item of items) {
+    const key = `${item.eventId}|${item.cycleKey}`;
+    const prev = byKey.get(key);
+    if (!prev || item.updatedAt >= prev.updatedAt) {
+      byKey.set(key, {
+        ...item,
+        realNetAmount: round2(Math.max(0, item.realNetAmount)),
+      });
+    }
+  }
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.cycleKey !== b.cycleKey) return b.cycleKey.localeCompare(a.cycleKey);
     return a.eventId.localeCompare(b.eventId);
   });
 }
@@ -117,6 +144,21 @@ function validateEvent(raw: unknown, index: number): string | null {
   }
   if (!isFiniteNumber(raw.netRate) || raw.netRate < 0) {
     return `El evento "${raw.name}" tiene una tarifa neta inválida.`;
+  }
+  if (
+    raw.rateMode !== undefined &&
+    !VALID_EVENT_RATE_MODES.has(raw.rateMode as EventRateMode)
+  ) {
+    return `El evento "${raw.name}" tiene un modo de tarifa no reconocido.`;
+  }
+  if (
+    raw.withholdingPct !== undefined &&
+    raw.withholdingPct !== null &&
+    (!isFiniteNumber(raw.withholdingPct) ||
+      raw.withholdingPct < 0 ||
+      raw.withholdingPct >= 100)
+  ) {
+    return `El evento "${raw.name}" tiene un porcentaje de retención inválido.`;
   }
   if (
     raw.grossRate !== undefined &&
@@ -202,6 +244,10 @@ function validateShift(raw: unknown, index: number): string | null {
     raw.snapshot.netRateSnap < 0 ||
     !isFiniteNumber(raw.snapshot.grossRateSnap) ||
     raw.snapshot.grossRateSnap < 0 ||
+    (raw.snapshot.withholdingPctSnap !== undefined &&
+      (!isFiniteNumber(raw.snapshot.withholdingPctSnap) ||
+        raw.snapshot.withholdingPctSnap < 0 ||
+        raw.snapshot.withholdingPctSnap >= 100)) ||
     !isFiniteNumber(raw.snapshot.multiplierSnap) ||
     raw.snapshot.multiplierSnap <= 0 ||
     !VALID_ROUNDING.has(raw.snapshot.roundingModeSnap as RoundingMode) ||
@@ -281,6 +327,69 @@ function validateScheduledShifts(
   }
 
   return { ok: true, value: dedupeScheduledShifts(validItems) };
+}
+
+function validateCyclePayrolls(
+  raw: unknown
+):
+  | { ok: true; value: CyclePayrollRecord[] }
+  | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: 'El bloque "cyclePayrolls" del archivo debe ser una lista válida.',
+    };
+  }
+
+  const validItems: CyclePayrollRecord[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!isRecord(item)) {
+      return {
+        ok: false,
+        error: `El registro de nómina en la posición ${i + 1} no es un objeto válido.`,
+      };
+    }
+    if (typeof item.id !== 'string' || item.id.trim() === '') {
+      return {
+        ok: false,
+        error: `El registro de nómina en la posición ${i + 1} no tiene un identificador válido.`,
+      };
+    }
+    if (typeof item.eventId !== 'string' || item.eventId.trim() === '') {
+      return {
+        ok: false,
+        error: `El registro de nómina "${item.id}" no tiene un evento asociado válido.`,
+      };
+    }
+    if (typeof item.cycleKey !== 'string' || !YEAR_MONTH_KEY_REGEX.test(item.cycleKey)) {
+      return {
+        ok: false,
+        error: `El registro de nómina "${item.id}" tiene una clave de ciclo inválida (formato esperado YYYY-MM).`,
+      };
+    }
+    if (!isFiniteNumber(item.realNetAmount) || item.realNetAmount < 0) {
+      return {
+        ok: false,
+        error: `El registro de nómina "${item.id}" tiene un importe real inválido.`,
+      };
+    }
+    validItems.push({
+      id: item.id,
+      eventId: item.eventId,
+      cycleKey: item.cycleKey,
+      realNetAmount: round2(item.realNetAmount),
+      updatedAt:
+        typeof item.updatedAt === 'string' && item.updatedAt.trim() !== ''
+          ? item.updatedAt
+          : new Date().toISOString(),
+    });
+  }
+
+  return { ok: true, value: dedupeCyclePayrolls(validItems) };
 }
 
 function validateMonthlyGoalOverrides(
@@ -404,6 +513,11 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
     return scheduledResult;
   }
 
+  const payrollsResult = validateCyclePayrolls(parsed.cyclePayrolls);
+  if (!payrollsResult.ok) {
+    return payrollsResult;
+  }
+
   for (let i = 0; i < parsed.events.length; i++) {
     const err = validateEvent(parsed.events[i], i);
     if (err) {
@@ -447,6 +561,7 @@ export function validateBackupJson(rawText: string): BackupValidationResult {
       events: parsed.events as WorkEvent[],
       shifts: sanitizedShifts,
       scheduledShifts: scheduledResult.value,
+      cyclePayrolls: payrollsResult.value,
       settings: sanitizedSettings,
     },
   };
@@ -457,6 +572,7 @@ export function mergeDatabases(
     events: WorkEvent[];
     shifts: ShiftRecord[];
     scheduledShifts?: ScheduledShift[];
+    cyclePayrolls?: CyclePayrollRecord[];
     settings: AppSettings;
   },
   incoming: ShiftLogDatabase
@@ -464,6 +580,7 @@ export function mergeDatabases(
   events: WorkEvent[];
   shifts: ShiftRecord[];
   scheduledShifts: ScheduledShift[];
+  cyclePayrolls: CyclePayrollRecord[];
   settings: AppSettings;
 } {
   const eventsMap = new Map<string, WorkEvent>();
@@ -493,6 +610,11 @@ export function mergeDatabases(
     ...(incoming.scheduledShifts ?? []),
   ]).filter((sc) => !workedKeys.has(`${sc.eventId}|${sc.date}`));
 
+  const mergedPayrolls = dedupeCyclePayrolls([
+    ...(current.cyclePayrolls ?? []),
+    ...(incoming.cyclePayrolls ?? []),
+  ]);
+
   const mergedOverrides: Record<string, MonthlyGoalConfig> = {
     ...(incoming.settings.monthlyGoalOverrides ?? {}),
     ...(current.settings.monthlyGoalOverrides ?? {}),
@@ -502,6 +624,7 @@ export function mergeDatabases(
     events: Array.from(eventsMap.values()),
     shifts: mergedShifts,
     scheduledShifts: mergedScheduled,
+    cyclePayrolls: mergedPayrolls,
     settings: {
       cycleStartDay: current.settings.cycleStartDay || incoming.settings.cycleStartDay,
       monthlyGoalNetEuros:
@@ -517,6 +640,7 @@ export function buildBackupDatabase(state: {
   events: WorkEvent[];
   shifts: ShiftRecord[];
   scheduledShifts?: ScheduledShift[];
+  cyclePayrolls?: CyclePayrollRecord[];
   settings: AppSettings;
 }): ShiftLogDatabase {
   return {
@@ -525,6 +649,7 @@ export function buildBackupDatabase(state: {
     events: state.events,
     shifts: state.shifts.map((s) => sanitizeShiftRecord(s)),
     scheduledShifts: dedupeScheduledShifts(state.scheduledShifts ?? []),
+    cyclePayrolls: dedupeCyclePayrolls(state.cyclePayrolls ?? []),
     settings: {
       ...state.settings,
       monthlyGoalOverrides: state.settings.monthlyGoalOverrides ?? {},

@@ -150,16 +150,18 @@ export const ShiftFormSheet: React.FC<ShiftFormSheetProps> = ({
     editingShift &&
       selectedEvent &&
       editingShift.eventId === selectedEvent.id &&
-      (editingShift.snapshot.netRateSnap !== selectedEvent.netRate ||
-        editingShift.snapshot.grossRateSnap !==
-          (selectedEvent.grossRate && selectedEvent.grossRate > 0
-            ? selectedEvent.grossRate
-            : selectedEvent.netRate) ||
-        editingShift.snapshot.roundingModeSnap !== selectedEvent.roundingMode ||
-        editingShift.snapshot.minGuaranteedHoursSnap !==
-          (selectedEvent.minGuaranteedHours || 0) ||
-        editingShift.snapshot.multiplierSnap !==
-          (selectedEvent.multipliers?.[rateType] ?? 1.0))
+      (() => {
+        const expected = createHistoricalSnapshot(selectedEvent, rateType);
+        return (
+          editingShift.snapshot.netRateSnap !== expected.netRateSnap ||
+          editingShift.snapshot.grossRateSnap !== expected.grossRateSnap ||
+          editingShift.snapshot.withholdingPctSnap !== expected.withholdingPctSnap ||
+          editingShift.snapshot.roundingModeSnap !== expected.roundingModeSnap ||
+          editingShift.snapshot.minGuaranteedHoursSnap !==
+            expected.minGuaranteedHoursSnap ||
+          editingShift.snapshot.multiplierSnap !== expected.multiplierSnap
+        );
+      })()
   );
 
   const handleSubmit = (e: React.FormEvent) => {

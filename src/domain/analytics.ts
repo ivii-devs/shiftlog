@@ -1,4 +1,4 @@
-import { timeToMinutes } from './calculations';
+import { computeEventCyclePayrollSummary, timeToMinutes } from './calculations';
 import {
   diffCalendarDays,
   enumerateCycleDates,
@@ -12,6 +12,7 @@ import { getTodayIsoLocal, parseIsoDateLocal, round2 } from './formatters';
 import type {
   AppSettings,
   CategoryColor,
+  CyclePayrollRecord,
   CycleWindow,
   ScheduledShift,
   ShiftRecord,
@@ -125,6 +126,25 @@ export interface CyclePredictions {
   estimatedShiftsNeededForHoursGoal: number | null;
 }
 
+export interface CyclePayrollReferenceItem {
+  eventId: string;
+  eventName: string;
+  color: CategoryColor;
+  realNetAmount: number;
+  estimatedNetAmount: number;
+  estimatedGrossAmount: number;
+  deviation: number;
+  deducedWithholdingPct: number | null;
+}
+
+export interface CyclePayrollSummary {
+  entries: CyclePayrollReferenceItem[];
+  totalRealNet: number;
+  totalEstimatedNetForClosedEvents: number;
+  totalDeviation: number;
+  isPartial: boolean;
+}
+
 export interface CycleAnalytics {
   cycle: CycleWindow;
   goalKey: string;
@@ -163,6 +183,7 @@ export interface CycleAnalytics {
   dailySeries: DailyCyclePoint[];
   weeklySeries: WeeklyCycleBarItem[];
   predictions: CyclePredictions;
+  payrollReference: CyclePayrollSummary | null;
 }
 
 export interface SimulateExtraWorkParams {
@@ -309,10 +330,12 @@ export function computeCycleAnalytics(params: {
   events: WorkEvent[];
   settings: AppSettings;
   scheduledShifts?: ScheduledShift[];
+  cyclePayrolls?: CyclePayrollRecord[];
   referenceDate?: string;
 }): CycleAnalytics {
   const { cycle, allShifts, events, settings } = params;
   const scheduledShifts = params.scheduledShifts ?? [];
+  const cyclePayrolls = params.cyclePayrolls ?? [];
   const todayIso = params.referenceDate ?? getTodayIsoLocal();
   const cycleShifts = filterShiftsByCycle(allShifts, cycle);
 
@@ -770,6 +793,67 @@ export function computeCycleAnalytics(params: {
     };
   });
 
+  // Informative real payroll reference for this cycle (strictly isolated from estimated totals)
+  const matchingPayrolls = cyclePayrolls.filter(
+    (p) => p.cycleKey === resolvedGoals.key
+  );
+  let payrollReference: CyclePayrollSummary | null = null;
+  if (matchingPayrolls.length > 0) {
+    const eventsById = new Map(events.map((ev) => [ev.id, ev]));
+    const entries: CyclePayrollReferenceItem[] = [];
+    const closedEventIds = new Set<string>();
+
+    for (const record of matchingPayrolls) {
+      if (closedEventIds.has(record.eventId)) continue;
+      const cat = byCategory.get(record.eventId);
+      const ev = eventsById.get(record.eventId);
+      if (!cat && !ev) continue;
+
+      closedEventIds.add(record.eventId);
+      const summary = computeEventCyclePayrollSummary({
+        estimatedNet: cat?.netAmount ?? 0,
+        estimatedGross: cat?.grossAmount ?? 0,
+        billableMinutes: cat?.billableMinutes ?? 0,
+        realNetAmount: record.realNetAmount,
+      });
+
+      entries.push({
+        eventId: record.eventId,
+        eventName: ev?.name ?? cat?.eventName ?? '',
+        color: ev?.color ?? cat?.color ?? 'emerald',
+        realNetAmount: summary.realNetAmount,
+        estimatedNetAmount: summary.estimatedNet,
+        estimatedGrossAmount: summary.estimatedGross,
+        deviation: summary.deviation,
+        deducedWithholdingPct: summary.deducedWithholdingPct,
+      });
+    }
+
+    if (entries.length > 0) {
+      entries.sort((a, b) => b.realNetAmount - a.realNetAmount);
+      const totalRealNet = round2(
+        entries.reduce((acc, item) => acc + item.realNetAmount, 0)
+      );
+      const totalEstimatedNetForClosedEvents = round2(
+        entries.reduce((acc, item) => acc + item.estimatedNetAmount, 0)
+      );
+      const totalDeviation = round2(
+        totalRealNet - totalEstimatedNetForClosedEvents
+      );
+      const isPartial = categoryBreakdown.some(
+        (cat) => !closedEventIds.has(cat.eventId)
+      );
+
+      payrollReference = {
+        entries,
+        totalRealNet,
+        totalEstimatedNetForClosedEvents,
+        totalDeviation,
+        isPartial,
+      };
+    }
+  }
+
   return {
     cycle,
     goalKey: resolvedGoals.key,
@@ -808,5 +892,6 @@ export function computeCycleAnalytics(params: {
     dailySeries,
     weeklySeries,
     predictions,
+    payrollReference,
   };
 }

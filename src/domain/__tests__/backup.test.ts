@@ -331,4 +331,119 @@ describe('backup validation, merge & exporters (T-01)', () => {
       '2026-05-25',
     ]);
   });
+
+  it('validates, exports, and merges rateMode, withholdingPct, and cyclePayrolls with backward compatibility (Feature 04 AC08)', () => {
+    const legacyNoPayroll = {
+      version: 1,
+      exportedAt: '2026-05-11T10:00:00.000Z',
+      events: [sampleEvent],
+      shifts: [createSampleShift('s-1', '2026-05-10')],
+      settings: sampleSettings,
+    };
+    const legacyRes = validateBackupJson(JSON.stringify(legacyNoPayroll));
+    expect(legacyRes.ok).toBe(true);
+    if (legacyRes.ok) {
+      expect(legacyRes.data.cyclePayrolls).toEqual([]);
+    }
+
+    // Rejects invalid rateMode, withholdingPct, or cyclePayrolls
+    expect(
+      validateBackupJson(
+        JSON.stringify({
+          ...legacyNoPayroll,
+          events: [{ ...sampleEvent, rateMode: 'invalid' }],
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      validateBackupJson(
+        JSON.stringify({
+          ...legacyNoPayroll,
+          events: [{ ...sampleEvent, withholdingPct: 120 }],
+        })
+      ).ok
+    ).toBe(false);
+    expect(
+      validateBackupJson(
+        JSON.stringify({
+          ...legacyNoPayroll,
+          cyclePayrolls: [
+            {
+              id: 'pay-bad',
+              eventId: 'ev-1',
+              cycleKey: '2026-99',
+              realNetAmount: 400,
+              updatedAt: '2026-05-31T00:00:00Z',
+            },
+          ],
+        })
+      ).ok
+    ).toBe(false);
+
+    const withholdingEvent: WorkEvent = {
+      ...sampleEvent,
+      rateMode: 'gross_withholding',
+      grossRate: 9.81,
+      withholdingPct: 6.5,
+      netRate: 9.17235,
+    };
+    const exported = buildBackupDatabase({
+      events: [withholdingEvent],
+      shifts: [createSampleShift('s-1', '2026-05-10')],
+      cyclePayrolls: [
+        {
+          id: 'pay-1',
+          eventId: 'ev-1',
+          cycleKey: '2026-05',
+          realNetAmount: 490.72,
+          updatedAt: '2026-05-31T10:00:00Z',
+        },
+        {
+          id: 'pay-dup-older',
+          eventId: 'ev-1',
+          cycleKey: '2026-05',
+          realNetAmount: 480.0,
+          updatedAt: '2026-05-30T10:00:00Z',
+        },
+      ],
+      settings: sampleSettings,
+    });
+    const validated = validateBackupJson(JSON.stringify(exported));
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.data.events[0].rateMode).toBe('gross_withholding');
+    expect(validated.data.events[0].withholdingPct).toBe(6.5);
+    expect(validated.data.cyclePayrolls).toHaveLength(1);
+    expect(validated.data.cyclePayrolls?.[0].realNetAmount).toBe(490.72);
+
+    // Merging keeps latest updatedAt per (eventId, cycleKey)
+    const merged = mergeDatabases(
+      {
+        events: [sampleEvent],
+        shifts: [],
+        cyclePayrolls: [
+          {
+            id: 'pay-local',
+            eventId: 'ev-1',
+            cycleKey: '2026-05',
+            realNetAmount: 495.0,
+            updatedAt: '2026-06-01T10:00:00Z',
+          },
+          {
+            id: 'pay-apr',
+            eventId: 'ev-1',
+            cycleKey: '2026-04',
+            realNetAmount: 310.0,
+            updatedAt: '2026-04-30T10:00:00Z',
+          },
+        ],
+        settings: sampleSettings,
+      },
+      validated.data
+    );
+    expect(merged.cyclePayrolls).toHaveLength(2);
+    expect(
+      merged.cyclePayrolls.find((p) => p.cycleKey === '2026-05')?.realNetAmount
+    ).toBe(495.0);
+  });
 });

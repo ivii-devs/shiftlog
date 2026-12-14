@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { calculateShiftTotals, createHistoricalSnapshot } from '../calculations';
+import {
+  buildRecalculatedShiftEconomicUpdate,
+  calculateShiftTotals,
+  computeEventCyclePayrollSummary,
+  createHistoricalSnapshot,
+  deriveNetRateFromGross,
+  previewBatchRecalculateCycleShifts,
+} from '../calculations';
 import { formatCurrency, formatMinutes, formatSignedCurrency } from '../formatters';
-import type { WorkEvent } from '../types';
+import type { ShiftRecord, WorkEvent } from '../types';
 
 const baseEvent: WorkEvent = {
   id: 'ev-1',
@@ -173,5 +180,129 @@ describe('calculations & formatters (T-03, T-04)', () => {
     expect(oldComputed.totalNetAmount).toBe(100.0);
     expect(recheckedOld.totalNetAmount).toBe(100.0);
     expect(newSnapshot.netRateSnap).toBe(20.0);
+  });
+
+  it('derives net rate from gross + withholding % without 2-decimal truncation loss (Feature 04 AC01)', () => {
+    const derived = deriveNetRateFromGross(9.81, 6.5);
+    expect(derived).toBe(9.17235);
+
+    const withholdingEvent: WorkEvent = {
+      ...baseEvent,
+      rateMode: 'gross_withholding',
+      grossRate: 9.81,
+      withholdingPct: 6.5,
+      netRate: derived,
+    };
+
+    const snapshot = createHistoricalSnapshot(withholdingEvent, 'normal');
+    expect(snapshot.grossRateSnap).toBe(9.81);
+    expect(snapshot.withholdingPctSnap).toBe(6.5);
+    expect(snapshot.netRateSnap).toBe(9.17235);
+
+    // 10h shift at 9.81€/h gross and 6.50% withholding:
+    // Gross = 98.10 €, Net = 98.10 * 0.935 = 91.7235 -> 91.72 € (vs truncated 9.17 * 10 = 91.70 €)
+    const computed = calculateShiftTotals({
+      startTime: '08:00',
+      endTime: '18:00',
+      breakMinutes: 0,
+      fixedBonus: 5,
+      expenseAdjustment: -2,
+      snapshot,
+    });
+
+    expect(computed.totalGrossAmount).toBe(101.1);
+    expect(computed.totalNetAmount).toBe(94.72);
+  });
+
+  it('recalculates economic snapshot fields in batch while preserving rounding, min hours, bonus, expense, and notes (Feature 04 AC04)', () => {
+    const oldEvent: WorkEvent = {
+      ...baseEvent,
+      rateMode: 'net',
+      netRate: 8.87,
+      grossRate: 9.81,
+      roundingMode: '30m',
+      minGuaranteedHours: 4,
+    };
+    const oldSnapshot = createHistoricalSnapshot(oldEvent, 'holiday');
+    const originalShift: ShiftRecord = {
+      id: 'sh-recalc-1',
+      eventId: oldEvent.id,
+      date: '2026-12-05',
+      startTime: '08:00',
+      endTime: '10:15', // 2h15m -> rounded 30m -> min guaranteed 4h
+      breakMinutes: 0,
+      rateType: 'holiday',
+      fixedBonus: 10,
+      expenseAdjustment: -3.5,
+      note: 'Turno festivo especial',
+      snapshot: oldSnapshot,
+      computed: calculateShiftTotals({
+        startTime: '08:00',
+        endTime: '10:15',
+        breakMinutes: 0,
+        fixedBonus: 10,
+        expenseAdjustment: -3.5,
+        snapshot: oldSnapshot,
+      }),
+      createdAt: '2026-12-05T12:00:00Z',
+    };
+
+    const nextConfig = {
+      rateMode: 'gross_withholding' as const,
+      netRate: deriveNetRateFromGross(9.81, 6.5),
+      grossRate: 9.81,
+      withholdingPct: 6.5,
+      multipliers: { normal: 1, holiday: 1.5, night: 1.25, overtime: 1.5 },
+    };
+
+    const updated = buildRecalculatedShiftEconomicUpdate(originalShift, nextConfig);
+    expect(updated.snapshot.roundingModeSnap).toBe('30m');
+    expect(updated.snapshot.minGuaranteedHoursSnap).toBe(4);
+    expect(updated.snapshot.withholdingPctSnap).toBe(6.5);
+    expect(updated.snapshot.grossRateSnap).toBe(9.81);
+    expect(updated.snapshot.multiplierSnap).toBe(1.5);
+    expect(updated.fixedBonus).toBe(10);
+    expect(updated.expenseAdjustment).toBe(-3.5);
+    expect(updated.note).toBe('Turno festivo especial');
+    // 4h * 9.81 * 1.5 = 58.86 € gross; net base = 58.86 * 0.935 = 55.0341; + 10 - 3.5 = 61.53 €
+    expect(updated.computed.billableMinutes).toBe(240);
+    expect(updated.computed.totalGrossAmount).toBe(65.36);
+    expect(updated.computed.totalNetAmount).toBe(61.53);
+
+    const preview = previewBatchRecalculateCycleShifts(
+      [originalShift],
+      oldEvent.id,
+      { startDate: '2026-12-01', endDate: '2026-12-31' },
+      nextConfig
+    );
+    expect(preview.affectedCount).toBe(1);
+    expect(preview.beforeNet).toBe(originalShift.computed.totalNetAmount);
+    expect(preview.afterNet).toBe(61.53);
+    expect(preview.netDiff).toBe(
+      Number((61.53 - originalShift.computed.totalNetAmount).toFixed(2))
+    );
+  });
+
+  it('deduces real payroll deviation, hourly net rate, and real withholding % accurately (Feature 04 AC05)', () => {
+    const summary = computeEventCyclePayrollSummary({
+      estimatedNet: 474.55,
+      estimatedGross: 524.84,
+      billableMinutes: 53.5 * 60,
+      realNetAmount: 490.72,
+    });
+
+    expect(summary.deviation).toBe(16.17);
+    expect(summary.realHourlyNetRate).toBe(9.17);
+    expect(summary.deducedWithholdingPct).toBe(6.5);
+
+    // When realNetAmount exceeds estimatedGross, deducedWithholdingPct is null (no negative withholding)
+    const bonusOverGross = computeEventCyclePayrollSummary({
+      estimatedNet: 100,
+      estimatedGross: 120,
+      billableMinutes: 600,
+      realNetAmount: 150,
+    });
+    expect(bonusOverGross.deviation).toBe(50);
+    expect(bonusOverGross.deducedWithholdingPct).toBeNull();
   });
 });

@@ -1,11 +1,97 @@
-import { round2 } from './formatters';
+import { round2, round6 } from './formatters';
 import type {
+  CycleWindow,
+  EventRateMode,
   RoundingMode,
   ShiftComputedTotals,
   ShiftHistoricalSnapshot,
   ShiftRateType,
+  ShiftRecord,
   WorkEvent,
 } from './types';
+
+export interface EventEconomicConfig {
+  rateMode?: EventRateMode;
+  netRate: number;
+  grossRate?: number;
+  withholdingPct?: number;
+  multipliers: WorkEvent['multipliers'];
+}
+
+export interface BatchRecalculatePreview {
+  affectedCount: number;
+  beforeNet: number;
+  afterNet: number;
+  beforeGross: number;
+  afterGross: number;
+  netDiff: number;
+  grossDiff: number;
+}
+
+export interface EventCyclePayrollSummary {
+  estimatedNet: number;
+  estimatedGross: number;
+  billableMinutes: number;
+  realNetAmount: number;
+  deviation: number;
+  realHourlyNetRate: number | null;
+  deducedWithholdingPct: number | null;
+}
+
+export function clampWithholdingPct(pct: number): number {
+  if (!Number.isFinite(pct)) return 0;
+  return round2(Math.max(0, Math.min(99.99, pct)));
+}
+
+export function deriveNetRateFromGross(
+  grossRate: number,
+  withholdingPct: number
+): number {
+  const safeGross = Number.isFinite(grossRate) ? Math.max(0, grossRate) : 0;
+  const safePct = clampWithholdingPct(withholdingPct);
+  return round6(safeGross * (1 - safePct / 100));
+}
+
+export function resolveEventEconomicSnapshotFields(
+  config: EventEconomicConfig,
+  rateType: ShiftRateType
+): Pick<
+  ShiftHistoricalSnapshot,
+  'netRateSnap' | 'grossRateSnap' | 'withholdingPctSnap' | 'multiplierSnap'
+> {
+  const multiplierSnap = config.multipliers?.[rateType] ?? 1.0;
+
+  if (
+    config.rateMode === 'gross_withholding' &&
+    typeof config.grossRate === 'number' &&
+    Number.isFinite(config.grossRate) &&
+    config.grossRate > 0
+  ) {
+    const grossRateSnap = round2(config.grossRate);
+    const withholdingPctSnap = clampWithholdingPct(config.withholdingPct ?? 0);
+    const netRateSnap = deriveNetRateFromGross(grossRateSnap, withholdingPctSnap);
+    return {
+      netRateSnap,
+      grossRateSnap,
+      withholdingPctSnap,
+      multiplierSnap,
+    };
+  }
+
+  const netRateSnap = round2(Math.max(0, config.netRate));
+  const grossRateSnap =
+    typeof config.grossRate === 'number' &&
+    Number.isFinite(config.grossRate) &&
+    config.grossRate > 0
+      ? round2(config.grossRate)
+      : netRateSnap;
+
+  return {
+    netRateSnap,
+    grossRateSnap,
+    multiplierSnap,
+  };
+}
 
 export function timeToMinutes(timeStr: string): number {
   const parts = timeStr.trim().split(':');
@@ -37,23 +123,23 @@ export function createHistoricalSnapshot(
   event: WorkEvent,
   rateType: ShiftRateType
 ): ShiftHistoricalSnapshot {
-  const netRateSnap = round2(Math.max(0, event.netRate));
-  const grossRateSnap =
-    typeof event.grossRate === 'number' && event.grossRate > 0
-      ? round2(event.grossRate)
-      : netRateSnap;
+  const economic = resolveEventEconomicSnapshotFields(event, rateType);
 
-  const multiplierSnap = event.multipliers?.[rateType] ?? 1.0;
-
-  return {
+  const snapshot: ShiftHistoricalSnapshot = {
     eventNameSnap: event.name,
     eventColorSnap: event.color,
-    netRateSnap,
-    grossRateSnap,
-    multiplierSnap,
+    netRateSnap: economic.netRateSnap,
+    grossRateSnap: economic.grossRateSnap,
+    multiplierSnap: economic.multiplierSnap,
     roundingModeSnap: event.roundingMode,
     minGuaranteedHoursSnap: Math.max(0, event.minGuaranteedHours || 0),
   };
+
+  if (economic.withholdingPctSnap !== undefined) {
+    snapshot.withholdingPctSnap = economic.withholdingPctSnap;
+  }
+
+  return snapshot;
 }
 
 export interface CalculateShiftInput {
@@ -87,9 +173,13 @@ export function calculateShiftTotals(input: CalculateShiftInput): ShiftComputedT
     rawDurationMinutes > 0 ? Math.max(roundedMinutes, minGuaranteedMinutes) : 0;
 
   const billableHours = billableMinutes / 60;
-  const baseNet = billableHours * input.snapshot.netRateSnap * input.snapshot.multiplierSnap;
   const baseGross =
     billableHours * input.snapshot.grossRateSnap * input.snapshot.multiplierSnap;
+  const baseNet =
+    typeof input.snapshot.withholdingPctSnap === 'number' &&
+    Number.isFinite(input.snapshot.withholdingPctSnap)
+      ? baseGross * (1 - clampWithholdingPct(input.snapshot.withholdingPctSnap) / 100)
+      : billableHours * input.snapshot.netRateSnap * input.snapshot.multiplierSnap;
 
   const bonus = Number.isFinite(input.fixedBonus) ? input.fixedBonus : 0;
   const expense = Number.isFinite(input.expenseAdjustment) ? input.expenseAdjustment : 0;
@@ -105,5 +195,111 @@ export function calculateShiftTotals(input: CalculateShiftInput): ShiftComputedT
     billableMinutes,
     totalNetAmount,
     totalGrossAmount,
+  };
+}
+
+export function buildRecalculatedShiftEconomicUpdate(
+  shift: ShiftRecord,
+  eventConfig: EventEconomicConfig
+): ShiftRecord {
+  const economic = resolveEventEconomicSnapshotFields(eventConfig, shift.rateType);
+
+  const nextSnapshot: ShiftHistoricalSnapshot = {
+    eventNameSnap: shift.snapshot.eventNameSnap,
+    eventColorSnap: shift.snapshot.eventColorSnap,
+    netRateSnap: economic.netRateSnap,
+    grossRateSnap: economic.grossRateSnap,
+    multiplierSnap: economic.multiplierSnap,
+    roundingModeSnap: shift.snapshot.roundingModeSnap,
+    minGuaranteedHoursSnap: shift.snapshot.minGuaranteedHoursSnap,
+  };
+
+  if (economic.withholdingPctSnap !== undefined) {
+    nextSnapshot.withholdingPctSnap = economic.withholdingPctSnap;
+  }
+
+  const nextComputed = calculateShiftTotals({
+    startTime: shift.startTime,
+    endTime: shift.endTime,
+    breakMinutes: shift.breakMinutes,
+    fixedBonus: shift.fixedBonus,
+    expenseAdjustment: shift.expenseAdjustment,
+    snapshot: nextSnapshot,
+  });
+
+  return {
+    ...shift,
+    snapshot: nextSnapshot,
+    computed: nextComputed,
+  };
+}
+
+export function previewBatchRecalculateCycleShifts(
+  allShifts: ShiftRecord[],
+  eventId: string,
+  cycle: Pick<CycleWindow, 'startDate' | 'endDate'>,
+  eventConfig: EventEconomicConfig
+): BatchRecalculatePreview {
+  const matching = allShifts.filter(
+    (s) => s.eventId === eventId && s.date >= cycle.startDate && s.date <= cycle.endDate
+  );
+
+  let beforeNet = 0;
+  let afterNet = 0;
+  let beforeGross = 0;
+  let afterGross = 0;
+
+  for (const shift of matching) {
+    beforeNet += shift.computed.totalNetAmount;
+    beforeGross += shift.computed.totalGrossAmount;
+    const recalculated = buildRecalculatedShiftEconomicUpdate(shift, eventConfig);
+    afterNet += recalculated.computed.totalNetAmount;
+    afterGross += recalculated.computed.totalGrossAmount;
+  }
+
+  const rBeforeNet = round2(beforeNet);
+  const rAfterNet = round2(afterNet);
+  const rBeforeGross = round2(beforeGross);
+  const rAfterGross = round2(afterGross);
+
+  return {
+    affectedCount: matching.length,
+    beforeNet: rBeforeNet,
+    afterNet: rAfterNet,
+    beforeGross: rBeforeGross,
+    afterGross: rAfterGross,
+    netDiff: round2(rAfterNet - rBeforeNet),
+    grossDiff: round2(rAfterGross - rBeforeGross),
+  };
+}
+
+export function computeEventCyclePayrollSummary(params: {
+  estimatedNet: number;
+  estimatedGross: number;
+  billableMinutes: number;
+  realNetAmount: number;
+}): EventCyclePayrollSummary {
+  const estimatedNet = round2(params.estimatedNet);
+  const estimatedGross = round2(params.estimatedGross);
+  const billableMinutes = Math.max(0, Math.round(params.billableMinutes));
+  const realNetAmount = round2(Math.max(0, params.realNetAmount));
+  const deviation = round2(realNetAmount - estimatedNet);
+
+  const realHourlyNetRate =
+    billableMinutes > 0 ? round2(realNetAmount / (billableMinutes / 60)) : null;
+
+  const deducedWithholdingPct =
+    estimatedGross > 0 && realNetAmount >= 0 && realNetAmount <= estimatedGross
+      ? round2(((estimatedGross - realNetAmount) / estimatedGross) * 100)
+      : null;
+
+  return {
+    estimatedNet,
+    estimatedGross,
+    billableMinutes,
+    realNetAmount,
+    deviation,
+    realHourlyNetRate,
+    deducedWithholdingPct,
   };
 }

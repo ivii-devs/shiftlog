@@ -1,6 +1,10 @@
 import React from 'react';
 import type { CycleAnalytics } from '../../domain/analytics';
-import { formatCurrency, formatPercentage } from '../../domain/formatters';
+import {
+  formatCurrency,
+  formatPercentage,
+  formatSignedCurrency,
+} from '../../domain/formatters';
 
 interface GrossVsNetCardProps {
   analytics: CycleAnalytics;
@@ -48,6 +52,35 @@ export const GrossVsNetCard: React.FC<GrossVsNetCardProps> = ({ analytics }) => 
           </div>
         </div>
       </div>
+
+      {analytics.payrollReference && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs">
+          <div className="text-text-secondary">
+            <span>
+              {analytics.payrollReference.isPartial
+                ? 'Cobro real registrado (parcial)'
+                : 'Cobro real registrado'}
+            </span>
+            <span className="font-mono tabular-nums ml-2 font-semibold text-text">
+              {formatCurrency(analytics.payrollReference.totalRealNet)}
+            </span>
+          </div>
+          <div className="text-text-secondary">
+            <span>Desviación: </span>
+            <strong
+              className={`font-mono tabular-nums ${
+                analytics.payrollReference.totalDeviation > 0
+                  ? 'text-emerald-500'
+                  : analytics.payrollReference.totalDeviation < 0
+                    ? 'text-red-500'
+                    : 'text-text'
+              }`}
+            >
+              {formatSignedCurrency(analytics.payrollReference.totalDeviation)}
+            </strong>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

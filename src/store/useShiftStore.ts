@@ -1,22 +1,30 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import {
+  dedupeCyclePayrolls,
   dedupeScheduledShifts,
   isValidCalendarDate,
   mergeDatabases,
   sanitizeShiftRecord,
 } from '../domain/backup';
-import { calculateShiftTotals, createHistoricalSnapshot } from '../domain/calculations';
+import {
+  buildRecalculatedShiftEconomicUpdate,
+  calculateShiftTotals,
+  createHistoricalSnapshot,
+  type EventEconomicConfig,
+} from '../domain/calculations';
 import {
   clampCycleStartDay,
   getAdjacentCycle,
   getCycleByAnchor,
   getCycleForDate,
+  isDateInCycle,
   parseYearMonthKey,
 } from '../domain/cycles';
-import { getTodayIsoLocal } from '../domain/formatters';
+import { getTodayIsoLocal, round2 } from '../domain/formatters';
 import type {
   AppSettings,
+  CyclePayrollRecord,
   CycleWindow,
   MonthlyGoalConfig,
   ScheduledShift,
@@ -108,6 +116,7 @@ interface ShiftStoreState {
   events: WorkEvent[];
   shifts: ShiftRecord[];
   scheduledShifts: ScheduledShift[];
+  cyclePayrolls: CyclePayrollRecord[];
   settings: AppSettings;
   activeCycleAnchor: { year: number; month: number };
   toast: ToastNotice | null;
@@ -136,10 +145,23 @@ interface ShiftStoreState {
   cloneShiftToToday: (shiftId: string) => ShiftRecord | null;
   duplicateShiftToDate: (shiftId: string, targetDate: string) => ShiftRecord | null;
   repeatShiftOnDates: (shiftId: string, targetDates: string[]) => ShiftRecord[];
+  recalculateCycleShiftsForEvent: (
+    eventId: string,
+    cycle: Pick<CycleWindow, 'startDate' | 'endDate'>,
+    overrideConfig?: EventEconomicConfig
+  ) => number;
 
   // Scheduled shift actions
   setScheduledDatesForEvent: (eventId: string, dates: string[]) => ScheduledShift[];
   removeScheduledShift: (scheduledShiftId: string) => void;
+
+  // Informative real payroll closure per event and cycle
+  setCyclePayroll: (
+    eventId: string,
+    cycleKey: string,
+    realNetAmount: number
+  ) => CyclePayrollRecord | null;
+  removeCyclePayroll: (eventId: string, cycleKey: string) => void;
 
   // Cycle & Settings actions
   updateSettings: (partial: Partial<AppSettings>) => void;
@@ -155,6 +177,7 @@ interface ShiftStoreState {
     events?: WorkEvent[];
     shifts?: ShiftRecord[];
     scheduledShifts?: ScheduledShift[];
+    cyclePayrolls?: CyclePayrollRecord[];
     settings?: AppSettings;
   }) => void;
 
@@ -216,6 +239,40 @@ export function hydratePersistedShiftState(
       )
     : currentState.scheduledShifts;
 
+  const sanitizedCyclePayrolls: CyclePayrollRecord[] = Array.isArray(
+    persisted.cyclePayrolls
+  )
+    ? dedupeCyclePayrolls(
+        persisted.cyclePayrolls
+          .filter(
+            (raw): raw is CyclePayrollRecord =>
+              Boolean(
+                raw &&
+                  typeof raw === 'object' &&
+                  typeof raw.id === 'string' &&
+                  raw.id.trim() !== '' &&
+                  typeof raw.eventId === 'string' &&
+                  raw.eventId.trim() !== '' &&
+                  typeof raw.cycleKey === 'string' &&
+                  Boolean(parseYearMonthKey(raw.cycleKey)) &&
+                  typeof raw.realNetAmount === 'number' &&
+                  Number.isFinite(raw.realNetAmount) &&
+                  raw.realNetAmount >= 0
+              )
+          )
+          .map((raw) => ({
+            id: raw.id,
+            eventId: raw.eventId,
+            cycleKey: raw.cycleKey,
+            realNetAmount: round2(raw.realNetAmount),
+            updatedAt:
+              typeof raw.updatedAt === 'string' && raw.updatedAt.trim() !== ''
+                ? raw.updatedAt
+                : new Date().toISOString(),
+          }))
+      )
+    : currentState.cyclePayrolls;
+
   const persistedSettings = persisted.settings;
   const sanitizedOverrides: Record<string, MonthlyGoalConfig> = {};
   if (
@@ -252,6 +309,7 @@ export function hydratePersistedShiftState(
     events: Array.isArray(persisted.events) ? persisted.events : currentState.events,
     shifts: sanitizedShifts,
     scheduledShifts: sanitizedScheduledShifts,
+    cyclePayrolls: sanitizedCyclePayrolls,
     settings: mergedSettings,
     activeCycleAnchor: getInitialCycleAnchor(mergedSettings.cycleStartDay),
   };
@@ -263,6 +321,7 @@ export const useShiftStore = create<ShiftStoreState>()(
       events: DEFAULT_EVENTS,
       shifts: [],
       scheduledShifts: [],
+      cyclePayrolls: [],
       settings: { ...DEFAULT_SETTINGS, monthlyGoalOverrides: {} },
       activeCycleAnchor: getInitialCycleAnchor(DEFAULT_SETTINGS.cycleStartDay),
       toast: null,
@@ -308,6 +367,7 @@ export const useShiftStore = create<ShiftStoreState>()(
         set((state) => ({
           events: state.events.filter((ev) => ev.id !== id),
           scheduledShifts: state.scheduledShifts.filter((sc) => sc.eventId !== id),
+          cyclePayrolls: state.cyclePayrolls.filter((cp) => cp.eventId !== id),
         }));
       },
 
@@ -506,6 +566,42 @@ export const useShiftStore = create<ShiftStoreState>()(
         return created;
       },
 
+      recalculateCycleShiftsForEvent: (eventId, cycle, overrideConfig) => {
+        const state = get();
+        const event = state.events.find((e) => e.id === eventId);
+        const config: EventEconomicConfig | undefined =
+          overrideConfig ??
+          (event
+            ? {
+                rateMode: event.rateMode,
+                netRate: event.netRate,
+                grossRate: event.grossRate,
+                withholdingPct: event.withholdingPct,
+                multipliers: event.multipliers,
+              }
+            : undefined);
+
+        if (!config) return 0;
+
+        let affectedCount = 0;
+        const nextShifts = state.shifts.map((shift) => {
+          if (
+            shift.eventId === eventId &&
+            isDateInCycle(shift.date, cycle as CycleWindow)
+          ) {
+            affectedCount += 1;
+            return buildRecalculatedShiftEconomicUpdate(shift, config);
+          }
+          return shift;
+        });
+
+        if (affectedCount > 0) {
+          set({ shifts: nextShifts });
+        }
+
+        return affectedCount;
+      },
+
       setScheduledDatesForEvent: (eventId, dates) => {
         const state = get();
         const eventExists = state.events.some((ev) => ev.id === eventId);
@@ -547,6 +643,43 @@ export const useShiftStore = create<ShiftStoreState>()(
         set((state) => ({
           scheduledShifts: state.scheduledShifts.filter(
             (sc) => sc.id !== scheduledShiftId
+          ),
+        }));
+      },
+
+      setCyclePayroll: (eventId, cycleKey, realNetAmount) => {
+        const state = get();
+        if (!parseYearMonthKey(cycleKey)) return null;
+        if (!Number.isFinite(realNetAmount) || realNetAmount < 0) return null;
+        if (!state.events.some((ev) => ev.id === eventId)) return null;
+
+        const existing = state.cyclePayrolls.find(
+          (cp) => cp.eventId === eventId && cp.cycleKey === cycleKey
+        );
+        const nextRecord: CyclePayrollRecord = {
+          id: existing?.id ?? generateId('pay'),
+          eventId,
+          cycleKey,
+          realNetAmount: round2(realNetAmount),
+          updatedAt: new Date().toISOString(),
+        };
+
+        set((s) => ({
+          cyclePayrolls: dedupeCyclePayrolls([
+            ...s.cyclePayrolls.filter(
+              (cp) => !(cp.eventId === eventId && cp.cycleKey === cycleKey)
+            ),
+            nextRecord,
+          ]),
+        }));
+
+        return nextRecord;
+      },
+
+      removeCyclePayroll: (eventId, cycleKey) => {
+        set((state) => ({
+          cyclePayrolls: state.cyclePayrolls.filter(
+            (cp) => !(cp.eventId === eventId && cp.cycleKey === cycleKey)
           ),
         }));
       },
@@ -664,6 +797,7 @@ export const useShiftStore = create<ShiftStoreState>()(
               events: db.events,
               shifts: db.shifts.map((s) => sanitizeShiftRecord(s)),
               scheduledShifts: dedupeScheduledShifts(db.scheduledShifts ?? []),
+              cyclePayrolls: dedupeCyclePayrolls(db.cyclePayrolls ?? []),
               settings: {
                 ...db.settings,
                 monthlyGoalOverrides: { ...(db.settings.monthlyGoalOverrides ?? {}) },
@@ -676,6 +810,7 @@ export const useShiftStore = create<ShiftStoreState>()(
               events: state.events,
               shifts: state.shifts,
               scheduledShifts: state.scheduledShifts,
+              cyclePayrolls: state.cyclePayrolls,
               settings: state.settings,
             },
             db
@@ -684,6 +819,7 @@ export const useShiftStore = create<ShiftStoreState>()(
             events: merged.events,
             shifts: merged.shifts,
             scheduledShifts: merged.scheduledShifts,
+            cyclePayrolls: merged.cyclePayrolls,
             settings: merged.settings,
           };
         });
@@ -702,6 +838,7 @@ export const useShiftStore = create<ShiftStoreState>()(
           events: customState?.events ?? DEFAULT_EVENTS,
           shifts: customState?.shifts ?? [],
           scheduledShifts: dedupeScheduledShifts(customState?.scheduledShifts ?? []),
+          cyclePayrolls: dedupeCyclePayrolls(customState?.cyclePayrolls ?? []),
           settings,
           activeCycleAnchor: getInitialCycleAnchor(settings.cycleStartDay),
           toast: null,
@@ -729,6 +866,7 @@ export const useShiftStore = create<ShiftStoreState>()(
         events: state.events,
         shifts: state.shifts,
         scheduledShifts: state.scheduledShifts,
+        cyclePayrolls: state.cyclePayrolls,
         settings: state.settings,
       }),
       merge: (persistedState, currentState) =>

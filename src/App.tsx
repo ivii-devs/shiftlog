@@ -23,6 +23,7 @@ export const App: React.FC = () => {
   const events = useShiftStore((s) => s.events);
   const shifts = useShiftStore((s) => s.shifts);
   const scheduledShifts = useShiftStore((s) => s.scheduledShifts);
+  const cyclePayrolls = useShiftStore((s) => s.cyclePayrolls);
   const settings = useShiftStore((s) => s.settings);
   const activeCycleAnchor = useShiftStore((s) => s.activeCycleAnchor);
 
@@ -74,8 +75,9 @@ export const App: React.FC = () => {
         events,
         settings,
         scheduledShifts,
+        cyclePayrolls,
       }),
-    [activeCycle, shifts, events, settings, scheduledShifts]
+    [activeCycle, shifts, events, settings, scheduledShifts, cyclePayrolls]
   );
 
   const exportShifts = useMemo(() => {
@@ -94,8 +96,19 @@ export const App: React.FC = () => {
             allShifts: exportShifts,
             events,
             settings,
+            cyclePayrolls: cyclePayrolls.filter(
+              (cp) => cp.eventId === exportEventId
+            ),
           }),
-    [activeCycle, analytics, events, exportEventId, exportShifts, settings]
+    [
+      activeCycle,
+      analytics,
+      cyclePayrolls,
+      events,
+      exportEventId,
+      exportShifts,
+      settings,
+    ]
   );
 
   const handleOpenNewShift = () => {

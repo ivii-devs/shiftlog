@@ -6,7 +6,14 @@ import {
 } from '../analytics';
 import { calculateShiftTotals, createHistoricalSnapshot } from '../calculations';
 import { getCycleForDate, getLastSixCycles, resolveCycleGoals } from '../cycles';
-import type { AppSettings, ScheduledShift, ShiftRecord, WorkEvent } from '../types';
+import { generateCycleCsv, generateCycleTxtReport } from '../exporters';
+import type {
+  AppSettings,
+  CyclePayrollRecord,
+  ScheduledShift,
+  ShiftRecord,
+  WorkEvent,
+} from '../types';
 
 const eventA: WorkEvent = {
   id: 'ev-a',
@@ -488,5 +495,95 @@ describe('cycles, per-month goals, analytics, predictions & simulator (T-02)', (
     expect(pastDecAnalytics.predictions.cyclePhase).toBe('past');
     expect(pastDecAnalytics.predictions.plannedDaysCount).toBe(0);
     expect(pastDecAnalytics.predictions.projectedTotalNet).toBe(360);
+  });
+
+  it('exposes informative payrollReference without altering estimated metrics, goals, or charts, and conditionally includes it in CSV/TXT exports (Feature 04 AC06)', () => {
+    const settings: AppSettings = {
+      cycleStartDay: 1,
+      monthlyGoalNetEuros: 500,
+      monthlyGoalHours: 40,
+      monthlyGoalOverrides: {},
+    };
+    const decCycle = getCycleForDate('2026-12-10', 1);
+    const shifts: ShiftRecord[] = [
+      makeShift('s-a', eventA, '2026-12-03', '08:00', '16:00'), // 8h -> 120 € net, 160 € gross
+      makeShift('s-b', eventB, '2026-12-05', '08:00', '16:00'), // 8h -> 96 € net, 120 € gross
+    ];
+
+    const baseline = computeCycleAnalytics({
+      cycle: decCycle,
+      allShifts: shifts,
+      events: [eventA, eventB],
+      settings,
+      referenceDate: '2026-12-10',
+    });
+    expect(baseline.payrollReference).toBeNull();
+    expect(generateCycleCsv(decCycle, shifts, baseline)).not.toContain('Cobro real');
+    expect(generateCycleTxtReport(decCycle, shifts, baseline)).not.toContain(
+      'Cobro real'
+    );
+
+    // Partial closure: only eventA closed at 128,50 € (vs 120,00 € estimated -> +8,50 €)
+    const partialPayrolls: CyclePayrollRecord[] = [
+      {
+        id: 'pay-1',
+        eventId: eventA.id,
+        cycleKey: '2026-12',
+        realNetAmount: 128.5,
+        updatedAt: '2026-12-14T00:00:00Z',
+      },
+    ];
+    const withPartial = computeCycleAnalytics({
+      cycle: decCycle,
+      allShifts: shifts,
+      events: [eventA, eventB],
+      settings,
+      cyclePayrolls: partialPayrolls,
+      referenceDate: '2026-12-10',
+    });
+
+    // Estimated metrics remain strictly untouched
+    expect(withPartial.totalNetEarned).toBe(baseline.totalNetEarned);
+    expect(withPartial.totalGrossEarned).toBe(baseline.totalGrossEarned);
+    expect(withPartial.goalEurosProgressPct).toBe(baseline.goalEurosProgressPct);
+    expect(withPartial.categoryBreakdown).toEqual(baseline.categoryBreakdown);
+
+    expect(withPartial.payrollReference).not.toBeNull();
+    expect(withPartial.payrollReference?.isPartial).toBe(true);
+    expect(withPartial.payrollReference?.totalRealNet).toBe(128.5);
+    expect(withPartial.payrollReference?.totalDeviation).toBe(8.5);
+
+    const csvPartial = generateCycleCsv(decCycle, shifts, withPartial);
+    expect(csvPartial).toContain('Cobro real nómina (parcial) (€);128,50');
+    expect(csvPartial).toContain('Desviación frente a estimado (€);8,50');
+
+    const txtPartial = generateCycleTxtReport(decCycle, shifts, withPartial);
+    expect(txtPartial).toContain('Cobro real nómina:');
+    expect(txtPartial).toContain('128,50 €');
+    expect(txtPartial).toContain('+8,50 €');
+    expect(txtPartial).toContain('parcial');
+
+    // Full closure: both events closed
+    const fullPayrolls: CyclePayrollRecord[] = [
+      ...partialPayrolls,
+      {
+        id: 'pay-2',
+        eventId: eventB.id,
+        cycleKey: '2026-12',
+        realNetAmount: 94.0,
+        updatedAt: '2026-12-14T00:05:00Z',
+      },
+    ];
+    const withFull = computeCycleAnalytics({
+      cycle: decCycle,
+      allShifts: shifts,
+      events: [eventA, eventB],
+      settings,
+      cyclePayrolls: fullPayrolls,
+      referenceDate: '2026-12-10',
+    });
+    expect(withFull.payrollReference?.isPartial).toBe(false);
+    expect(withFull.payrollReference?.totalRealNet).toBe(222.5);
+    expect(withFull.payrollReference?.totalDeviation).toBe(6.5);
   });
 });

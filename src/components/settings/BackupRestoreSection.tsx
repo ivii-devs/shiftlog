@@ -23,6 +23,7 @@ export const BackupRestoreSection: React.FC = () => {
   const events = useShiftStore((s) => s.events);
   const shifts = useShiftStore((s) => s.shifts);
   const scheduledShifts = useShiftStore((s) => s.scheduledShifts);
+  const cyclePayrolls = useShiftStore((s) => s.cyclePayrolls);
   const settings = useShiftStore((s) => s.settings);
   const importDatabase = useShiftStore((s) => s.importDatabase);
   const showToast = useShiftStore((s) => s.showToast);
@@ -32,7 +33,13 @@ export const BackupRestoreSection: React.FC = () => {
   const [pendingBackup, setPendingBackup] = useState<ShiftLogDatabase | null>(null);
 
   const handleExportJson = () => {
-    const db = buildBackupDatabase({ events, shifts, scheduledShifts, settings });
+    const db = buildBackupDatabase({
+      events,
+      shifts,
+      scheduledShifts,
+      cyclePayrolls,
+      settings,
+    });
     const jsonString = JSON.stringify(db, null, 2);
     const filename = `shiftlog-backup-${getTodayIsoLocal()}.json`;
     downloadFile(jsonString, filename, 'application/json;charset=utf-8');
@@ -159,6 +166,19 @@ export const BackupRestoreSection: React.FC = () => {
                   {pendingBackup.shifts.length}
                 </span>{' '}
                 turnos
+              </>
+            )}
+            {(pendingBackup.cyclePayrolls?.length ?? 0) > 0 && (
+              <>
+                {' '}
+                (con{' '}
+                <span className="font-mono tabular-nums font-semibold text-text">
+                  {pendingBackup.cyclePayrolls?.length}
+                </span>{' '}
+                {pendingBackup.cyclePayrolls?.length === 1
+                  ? 'cierre de nómina'
+                  : 'cierres de nómina'}
+                )
               </>
             )}
             . Elige cómo deseas aplicar la restauración:
